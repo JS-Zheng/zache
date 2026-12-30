@@ -1,0 +1,233 @@
+#compdef zache
+#
+# Works where the lib is not loaded, so the short names and the commands'
+# descriptions are copies; tests compare them, and the options with each
+# parser. Helpers are `__zache_*`, apart from zache's own names.
+
+# __zache_keys [OPTIONS...] WHAT DIR LABEL
+#
+# Offers the names of DIR's records. WHAT is `record`, every name, or `key`,
+# without the hashed ones, which no call takes, or `place`, only the --at
+# paths. DIR `comp+at` adds those, the one case that loads a tool.
+(( $+functions[__zache_keys] )) || __zache_keys() {
+    local -a _zache_keys
+    if [[ -z ${_zache_part-} ]]; then
+        :
+    elif [[ ${@[-2]} == comp* ]]; then
+        # `_` spelt out, so glob_dots does not list a failure under its `.`
+        # name.
+        _zache_keys=($_zache_part/comp/(|.)_*(N:t))
+        _zache_keys=(${(u)_zache_keys#.})
+        [[ ${@[-2]} == comp+at ]] && () {
+            emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+            local -a _zache_places
+            # zle shows no stderr.
+            if _zache_cli_load 2>/dev/null; then
+                _zache_comp_places && _zache_keys+=($_zache_places)
+            else
+                _message -r "$(_zache_go_off $_zache_off 2>&1)"
+            fi
+        }
+    else
+        _zache_keys=($_zache_part/${@[-2]}/*(N:t))
+    fi
+    case ${@[-3]} in
+        (key) _zache_keys=(${_zache_keys:#+*}) ;;
+        (place) _zache_keys=(${(M)_zache_keys:#/*}) ;;
+    esac
+    # _describe splits at `:` and takes `\` as an escape.
+    _zache_keys=("${(@)${(@)_zache_keys//\\/\\\\}//:/\\:}")
+    _describe -t keys ${@[-1]} _zache_keys
+}
+
+# Offers the bundles a NAME can load.
+(( $+functions[__zache_bundles] )) || __zache_bundles() {
+    local -a _zache_names
+    _zache_names=(${${(M)${XDG_CONFIG_HOME-}:#/*}:-$HOME/.config}/zache/bundles/*.zache(N:t:r) ${ZDOTDIR:-$HOME}/.zache/*.zache(N:t:r))
+    compadd "$@" -- ${${_zache_names:#[^a-z0-9_]*}:#(*[^a-z0-9_.-]*|update)}
+}
+
+(( $+functions[__zache_call] )) || __zache_call() {
+    local -i _zache_dd=${words[(i)--]}
+    if (( _zache_dd < CURRENT )); then
+        words=("${(@)words[_zache_dd+1,-1]}")
+        (( CURRENT -= _zache_dd ))
+        # The producer is a file on PATH; a function for call.
+        if [[ $1 == call ]]; then
+            if (( CURRENT == 1 )); then _functions; else _default; fi
+        elif (( CURRENT == 1 )); then
+            _command_names -e
+        else
+            _normal
+        fi
+        return
+    fi
+    local -a _zache_specs=(
+        '*'{-c,--cmd}'[another program the output depends on]:command:{_command_names -e}'
+        '*'{-f,--file}'[a file the output depends on]:file:_files'
+        '*'{-V,--var}'[a variable the output depends on]:variable:_parameters'
+        '(-o)--force[run COMMAND now, even if the cache is up to date]'
+        '(- *)'{-h,--help}'[show the help of this command]'
+    )
+    case $1 in
+        (run)
+            _zache_specs+=(
+                '-v[store the output in this variable instead of REPLY]:variable:_parameters'
+                '(-o)--path[store the output as a file and its path in REPLY]'
+                '(-o)--source[store the output as a compiled file to source]'
+                '(-o)--keep-failure[cache a failure until an input changes]'
+                '(--path --source --force --keep-failure)-o[write the output to this file at every call]:file:_files'
+                "1: :{__zache_keys key run key; compadd -- --}"
+            )
+            ;;
+        (completion)
+            _zache_specs+=(
+                '(-o 1)--at[keep the completion at this path, as /dir/_name]:path:_files'
+                '(-o)--keep-failure[cache a failure until an input changes]'
+                '(--at --force --keep-failure 1)-o[write the completion to this file at every call]:file:_files'
+                "1: :{__zache_keys key comp _name; compadd -- --}"
+            )
+            # -v names the file -o writes.
+            (( ${words[(I)-o]} )) &&
+                _zache_specs+=('-v[deliver the path written into this variable]:variable:_parameters')
+            ;;
+        (call)
+            _zache_specs+=(
+                '*-v[a variable the function sets, to keep]:variable:_parameters'
+                '(--force)-o[write the variables to this file at every call]:file:_files'
+                "1: :{__zache_keys key call key; compadd -- --}"
+            )
+            ;;
+    esac
+    _arguments -S -A '-*' : $_zache_specs '2: :(--)'
+}
+
+local curcontext=$curcontext state state_descr line
+local -A opt_args
+# Copies of zache-help's.
+local -a _zache_cmds=(
+    'run:cache a command'"'"'s output'
+    'completion:cache a generated completion as a file on fpath'
+    'call:run a function once and cache the variables it sets'
+    'which:find the path of a program without forking'
+    'brew:cache brew shellenv'
+    'bundle:load a list of completions from a file'
+    'status:show what is cached'
+    'explain:show what changed since a tool last ran'
+    'clean:delete cache entries'
+    'compile:compile zache'"'"'s own files'
+    'init:check the store and set up fpath'
+    'help:show the commands, or how to use one'
+)
+local -A _zache_short=(r run comp completion c call w which st status ex explain)
+
+_arguments -C \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(- *)--version[show the version]' \
+    '1: :->cmd' \
+    '*:: :->args' && return 0
+
+case $state in
+    (cmd)
+        _describe -t commands 'zache command' _zache_cmds
+        ;;
+    (args)
+        local _zache_cmd=${_zache_short[$words[1]]:-$words[1]}
+        curcontext=${curcontext%:*:*}:zache-$_zache_cmd:
+        case $_zache_cmd in
+            (run|completion|call)
+                __zache_call $_zache_cmd
+                ;;
+            (which)
+                _arguments -S \
+                    '-v[store the output in this variable instead of REPLY]:variable:_parameters' \
+                    '(- *)'{-h,--help}'[show the help of this command]' \
+                    '1:command:{_command_names -e}'
+                ;;
+            (explain)
+                if (( CURRENT == 2 )); then
+                    _alternative \
+                        'commands:subcommand:(run call completion)' \
+                        'options:option:((-h\:"show the help of this command" --help\:"show the help of this command"))'
+                elif [[ $words[2] != -* ]]; then
+                    local _zache_sub=${_zache_short[$words[2]]:-$words[2]}
+                    _zache_sub=${_zache_sub/#completion/comp}
+                    [[ $_zache_sub == (run|comp|call) ]] || return 1
+                    if (( CURRENT == 3 )); then
+                        local _zache_opts='-h\:"show the help of this command" --help\:"show the help of this command"'
+                        [[ $_zache_sub != comp ]] ||
+                            _zache_opts+=' --at\:"the completion kept at this path"'
+                        _alternative "options:option:(($_zache_opts))" \
+                            "keys:record:__zache_keys record $_zache_sub record"
+                    elif (( CURRENT == 4 )) && [[ $words[3] == --at ]]; then
+                        _alternative 'keys:record:__zache_keys place comp+at record' \
+                            'files:file:_files'
+                    fi
+                fi
+                ;;
+            (clean)
+                if (( CURRENT == 2 )); then
+                    _alternative \
+                        'commands:subcommand:(run call completion)' \
+                        'options:option:((--all\:"remove every record and completion" --others\:"remove what other hosts and zsh versions keep" -h\:"show the help of this command" --help\:"show the help of this command"))'
+                elif [[ $words[2] != -* ]]; then
+                    local _zache_sub=${_zache_short[$words[2]]:-$words[2]}
+                    _zache_sub=${_zache_sub/#completion/comp+at}
+                    if (( CURRENT == 3 )); then
+                        _alternative 'options:option:((--all\:"remove every record of this subcommand" -h\:"show the help of this command" --help\:"show the help of this command" --\:"the patterns follow, one may start with -"))' \
+                            "keys:record:__zache_keys record $_zache_sub record"
+                    elif [[ $words[3] != (--all|-h|--help) ]]; then
+                        __zache_keys record $_zache_sub record
+                    fi
+                fi
+                ;;
+            (compile)
+                (( CURRENT == 2 )) && _arguments \
+                    '(- *)--check[list compiled files that are missing or outdated]' \
+                    '(- *)--clean[delete the compiled files]' \
+                    '(- *)'{-h,--help}'[show the help of this command]'
+                ;;
+            (brew)
+                (( CURRENT == 2 )) && _alternative \
+                    'commands:subcommand:((shellenv\:"Homebrew'"'"'s shell setup, cached"))' \
+                    'options:option:((-h\:"show the help of this command" --help\:"show the help of this command"))'
+                (( CURRENT == 3 )) && [[ $words[2] == shellenv ]] &&
+                    _alternative 'options:option:((-h\:"show the help of this command" --help\:"show the help of this command"))'
+                ;;
+            (bundle)
+                # A file is named by its absolute path only.
+                local -a _zache_bundle_files
+                [[ $PREFIX != (/|\~)* ]] ||
+                    _zache_bundle_files=('files:bundle file:_files -g "*.zache"')
+                if (( CURRENT == 2 )); then
+                    _alternative \
+                        'commands:subcommand:((update\:"judge manual bundles again at the next start"))' \
+                        'options:option:((--manual\:"no check at a start, until update" -h\:"show the help of this command" --help\:"show the help of this command"))' \
+                        'bundles:bundle:__zache_bundles' \
+                        $_zache_bundle_files
+                elif (( CURRENT == 3 )) && [[ $words[2] == --manual ]]; then
+                    _alternative \
+                        'bundles:bundle:__zache_bundles' \
+                        $_zache_bundle_files
+                elif [[ $words[2] == update ]]; then
+                    _alternative \
+                        'bundles:bundle:__zache_bundles'
+                fi
+                ;;
+            (status|init)
+                (( CURRENT == 2 )) &&
+                    _arguments '(- *)'{-h,--help}'[show the help of this command]'
+                ;;
+            (help)
+                if (( CURRENT == 2 )); then
+                    local -a _zache_flags=(
+                        '-h:show the help of help' '--help:show the help of help'
+                        '--version:show the help of --version'
+                    )
+                    _describe -t commands 'zache command' _zache_cmds
+                    _describe -t options option _zache_flags
+                fi
+                ;;
+        esac
+        ;;
+esac

@@ -1,0 +1,25 @@
+# Sourced by zache.plugin.zsh, in its frame, when what it loaded is of another
+# build. zsh reads a `.zwc` not older than its file, so after an update that
+# keeps older times it reads the build before: those go, and the files are read.
+# It holds no build token, as it mends files of two builds.
+#
+# No start that comes here compiles: the entry may itself be read from an old
+# `.zwc`, a manager's, and then each would, for the next to remove.
+() {
+    emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+    local -a _zache_zwc
+    # Another user's, or a package manager's, are not this shell's to remove.
+    [[ -O $_zache_here/lib && -w $_zache_here/lib && -w $_zache_here/functions ]] || return 1
+    _zache_zwc=($_zache_here/lib/zache-*.zwc(N) $_zache_here/functions/zache-*.zwc(N))
+    (( $#_zache_zwc )) || return 1
+    command rm -f -- $_zache_zwc
+} 2>/dev/null || {
+    typeset -g +x _zache_no_compile=1
+    return 0
+}
+_zache_stale=
+# As zache.plugin.zsh does.
+builtin source $_zache_here/lib/zache-command.zsh
+[[ -n ${ZACHE_DISABLE-} || $ZSH_VERSION != (5.<8->*|<6->.*) ]] ||
+    builtin source $_zache_here/lib/zache-store.zsh
+typeset -g +x _zache_no_compile=1

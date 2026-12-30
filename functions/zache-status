@@ -1,0 +1,339 @@
+# Prints what a user acts on first, then the details.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+local _zache_f _zache_when _zache_why _zache_cause _zache_x _zache_refused= \
+    _zache_fail_said
+local -i _zache_n _zache_fails
+local -A _zache_counts
+local -a _zache_out _zache_unlisted _zache_found _zache_others \
+    _zache_skipped _zache_src_files _zache_src_keys _zache_outs \
+    _zache_named _zache_fs _zache_ns _zache_ls _zache_key_labels
+if (( $# )); then
+    _zache_usage status 'takes no arguments'
+    return 3
+fi
+_zache_cli_load || return
+local $_zache_fields_rec $_zache_fields_item
+local -a $_zache_lists_item
+
+# The details print after the summary, which needs their counts.
+_zache_say() {
+    _zache_out+=("$1")
+}
+
+_zache_status_inputs() {
+    local _zache_vtext _zache_noun
+    local -i _zache_j
+    _zache_say "    $1: ${(j: :)${(@q+)_zache_words}}"
+    (( ! $#_zache_item_vars )) ||
+        _zache_say "    keeps: ${(j: :)${(@q+)_zache_item_vars}}"
+    for (( _zache_j = 1; _zache_j <= $#_zache_item_kinds; _zache_j++ )); do
+        case $_zache_item_kinds[_zache_j] in
+            (c)
+                if [[ $_zache_item_values[_zache_j] == - ]]; then
+                    _zache_say "    command ${(q+)_zache_item_names[_zache_j]}: absent"
+                else
+                    _zache_say "    command ${(q+)_zache_item_names[_zache_j]}: ${(q+)_zache_item_values[_zache_j]}"
+                fi
+                ;;
+            (V)
+                _zache_var_text $_zache_item_values[_zache_j] $2
+                _zache_say "    variable ${(q+)_zache_item_names[_zache_j]}: $_zache_vtext"
+                ;;
+            (F) _zache_say "    function ${(q+)_zache_item_names[_zache_j]}: its code" ;;
+            (*)
+                _zache_noun=${_zache_kind_nouns[$_zache_item_kinds[_zache_j]]-}
+                [[ -n $_zache_noun ]] || continue
+                if [[ $_zache_item_values[_zache_j] == - ]]; then
+                    _zache_say "    $_zache_noun ${(q+)_zache_item_names[_zache_j]}: absent"
+                else
+                    _zache_say "    $_zache_noun ${(q+)_zache_item_names[_zache_j]}"
+                fi
+                ;;
+        esac
+    done
+}
+
+# 0 when a command or file of the state line just parsed has changed. Lookups,
+# --var and functions are the start's, not this shell's, so they are never
+# claimed.
+_zache_status_stale() {
+    local $_zache_fields_now
+    local -a $_zache_lists_now
+    local -i _zache_j
+    _zache_state_now recorded completion
+    for (( _zache_j = 1; _zache_j <= $#_zache_item_kinds; _zache_j++ )); do
+        [[ $_zache_item_kinds[_zache_j] != [aFV] ]] || continue
+        [[ $_zache_item_values[_zache_j] == "$_zache_now_values[_zache_j]" &&
+           $_zache_item_stats[_zache_j] == "$_zache_now_stats[_zache_j]" ]] ||
+            return 0
+    done
+    return 1
+}
+
+# 1, telling why, when OWNER's directories are refused.
+_zache_status_judged() {
+    _zache_cli_judge $1 list && return 0
+    _zache_say "$2: not listed: $_zache_why"
+    _zache_unlisted+=($2)
+    return 1
+}
+
+# Lists one section. Leaves `_zache_fs`, `_zache_ns` and `_zache_ls` for the
+# caller until the next one.
+_zache_status_list() {
+    local _zache_f _zache_text _zache_label _zache_entry_name _zache_clean \
+        _zache_retry
+    local -a _zache_files
+    local -i _zache_rc _zache_read _zache_failed=0 _zache_records
+    _zache_entries $1 $2
+    _zache_files=($_zache_fs) _zache_ls=()
+    _zache_say "$3: $#_zache_files"
+    for _zache_f in $_zache_files; do
+        _zache_status_when $_zache_f
+        _zache_rc=0 _zache_text=
+        _zache_$1_entry $2 ${_zache_f:t} 2>/dev/null || _zache_rc=$?
+        if (( _zache_rc )); then
+            _zache_cli_verdict $_zache_f $_zache_rc
+            (( _zache_rc != 2 )) || [[ $2 != run ]] || _zache_run_gone
+            _zache_entry_label ${_zache_f:t} 0
+            _zache_ls+=("$_zache_label")
+            _zache_say "  $_zache_label  $_zache_why${_zache_when:+  $_zache_when}"
+            continue
+        fi
+        _zache_read=0
+        _zache_line_items "$_zache_rec_state" && _zache_read=1
+        _zache_entry_label ${_zache_f:t} $_zache_read
+        _zache_ls+=("$_zache_label")
+        if [[ $2 == failed ||
+              $2 == run && $_zache_rec_type == x ]]; then
+            (( ++_zache_fails, ++_zache_failed ))
+            if [[ $2 == run ]]; then
+                _zache_fail_retry run ${_zache_f:t}
+            elif (( _zache_read )) && [[ -n $_zache_item_at ]]; then
+                _zache_fail_retry completion $_zache_item_at
+            else
+                _zache_fail_retry completion ${${_zache_f:t}#.}
+            fi
+            _zache_fail_said=$_zache_retry
+        fi
+        _zache_say "  $_zache_label${_zache_text:+  $_zache_text}${_zache_when:+  $_zache_when}"
+        # Only completions: a stale one still serves, from fpath, and may be
+        # one the config no longer calls. A stale run or call record serves
+        # nothing.
+        if [[ $2 == (comp|at) ]] && (( _zache_read )) && _zache_status_stale; then
+            _zache_clean_hint completion ${_zache_item_at:-${_zache_f:t}}
+            _zache_say "    stale for its recorded call; if the config no longer calls it: $_zache_clean"
+        fi
+        if (( _zache_read )); then
+            _zache_status_inputs $4 $2
+        else
+            _zache_say '    (a state line this zache does not read)'
+        fi
+    done
+    (( _zache_records = $#_zache_files - _zache_failed ))
+    _zache_counts[$2]=$_zache_records
+}
+
+_zache_status_when() {
+    local -a _zache_mtime
+    builtin zstat -A _zache_mtime -F '%Y-%m-%d %H:%M:%S' +mtime -- $1 \
+        2>/dev/null
+    _zache_when=${_zache_mtime[1]-}
+}
+
+# Sets `_zache_text`, and adds the kept files the record names to
+# `_zache_named`, valid or not: one whose `.zwc` is gone still names its
+# output.
+_zache_run_entry() {
+    local -i _zache_rc=0
+    local -a _zache_kept
+    _zache_rec_read run $2 || _zache_rc=$?
+    if [[ $_zache_rec_type == [fp] && -n $_zache_rec_body ]]; then
+        _zache_kept=(${(s: :)_zache_rec_body})
+        _zache_named+=($_zache_part/run_src/$_zache_kept[1]{,.zwc})
+    fi
+    (( ! _zache_rc )) || return $_zache_rc
+    case $_zache_rec_type in
+        (r) _zache_text=run ;;
+        (p) _zache_text="run --path ($_zache_kept[2] bytes)" ;;
+        (f) _zache_text="run --source ($_zache_kept[2] bytes)" ;;
+        (x)
+            _zache_fail_cause run $_zache_rec_body
+            _zache_text="run $_zache_cause"
+            ;;
+    esac
+}
+
+_zache_call_entry() {
+    _zache_rec_read call $2 || return
+    _zache_text=call
+}
+
+_zache_comp_entry() {
+    local $_zache_fields_item $_zache_fields_now
+    local -a $_zache_lists_item $_zache_lists_now
+    case $1 in
+        (comp) _zache_rec_read comp $2 || return ;;
+        (at)
+            _zache_rec_read comp $2 || return
+            _zache_line_items $_zache_rec_state || return 0
+            local _zache_at_file
+            _zache_state_now recorded completion
+            _zache_cli_at_file
+            case $_zache_at_file in
+                (gone) _zache_text='its file is gone; the next call makes it again' ;;
+                (hidden) _zache_text='its file cannot be reached: a directory above it cannot be entered' ;;
+                (changed) _zache_text='its file changed since zache wrote it; the next call writes it again' ;;
+            esac
+            ;;
+        (failed)
+            _zache_rec_read comp $2 || return
+            _zache_fail_cause comp $_zache_rec_body
+            _zache_text=$_zache_cause
+            () {
+                local _zache_fstate=$_zache_rec_state $_zache_fields_rec
+                _zache_rec_read comp ${1#.} 2>/dev/null || return 0
+                [[ $_zache_rec_state == "$_zache_fstate" ]] ||
+                    _zache_text+="; a valid file of another state is beside it, which a call of that state uses (zache explain judges both against now)"
+            } $2
+            ;;
+    esac
+    return 0
+}
+
+# Kept files no record names: older outputs a shell may still hold.
+# `_zache_src_keys`: their keys that still have a record, whose removal takes
+# them.
+_zache_run_unnamed() {
+    _zache_src_files=($_zache_part/run_src/*(N)) _zache_src_keys=()
+    (( $#_zache_src_files )) || return 0
+    _zache_src_files=(${_zache_src_files:|_zache_named})
+    _zache_src_keys=(${(u)${${(M)${_zache_src_files:t}:#*@*}%%@*}})
+    _zache_src_keys=(${_zache_src_keys:*_zache_ns})
+    return 0
+}
+
+{
+_zache_say 'details:'
+_zache_say "partition: ${(q+)_zache_part}"
+if (( _zache_use_hash )); then
+    _zache_say 'lookup: hash'
+else
+    _zache_say 'lookup: path'
+fi
+# Refused, this directory stops every write.
+_zache_cli_judge store || _zache_refused=$_zache_why
+if _zache_status_judged run runs; then
+    _zache_status_list run run runs runs
+    _zache_run_unnamed
+    if (( $#_zache_src_files )); then
+        _zache_cli_kept_outs $_zache_src_files
+        # `du -c`'s last line is the total.
+        _zache_x="kept files no record names: $#_zache_outs (${${"$(command du -skc -- $_zache_src_files 2>/dev/null)"##*$'\n'}%%[[:space:]]*}K)"
+        _zache_n=0
+        for _zache_f in $_zache_outs; do
+            (( ${_zache_src_keys[(Ie)${${_zache_f:t}%%@*}]} )) ||
+                (( ++_zache_n ))
+        done
+        for _zache_f in $_zache_src_keys; do
+            _zache_key_labels+=("$_zache_ls[$_zache_ns[(Ie)$_zache_f]]")
+        done
+        # `:#0` drops the clause when there are none.
+        if (( $#_zache_src_keys )); then
+            _zache_say "$_zache_x, earlier outputs of ${(j:, :)_zache_key_labels}${${_zache_n:#0}:+, and $_zache_n of no key's record}; a shell may still hold one: zache clean run KEY removes a key's with its record, run --all every one, with every run record"
+        else
+            _zache_say "$_zache_x, of no key's record; a shell may still hold one: zache clean run --all removes them, with every run record"
+        fi
+    fi
+fi
+_zache_status_judged call calls && _zache_status_list call call calls calls
+if _zache_status_judged comp completions; then
+    _zache_status_list comp comp completions runs
+    _zache_status_list comp failed 'completion failures' runs
+    _zache_status_list comp at 'completions --at' runs
+fi
+local -a _zache_bundle_files _zache_bundle_names _zache_bundle_modes
+local -i _zache_i
+if _zache_status_judged bundle bundles; then
+    _zache_bundle_records
+    (( ! $#_zache_bundle_files )) || _zache_say "bundles: $#_zache_bundle_files"
+    for (( _zache_i = 1; _zache_i <= $#_zache_bundle_files; _zache_i++ )); do
+        _zache_say "  ${(q+)_zache_bundle_names[_zache_i]}  $_zache_bundle_modes[_zache_i]  ${(q+)_zache_bundle_files[_zache_i]:t}"
+    done
+fi
+local -i _zache_manual=${#${(M)_zache_bundle_modes:#manual}}
+_zache_cli_partitions
+_zache_say "other partitions: $#_zache_found"
+for _zache_f in $_zache_found; do
+    _zache_status_when $_zache_f
+    _zache_say "  ${(q+)_zache_f:t}  ${"$(command du -sk -- $_zache_f 2>/dev/null)"%%[[:space:]]*}K${_zache_when:+  $_zache_when}"
+done
+if (( $#_zache_skipped )); then
+    _zache_say "not removed (not private, or holds other files; remove by hand): $#_zache_skipped"
+    for _zache_f in $_zache_skipped; do
+        _zache_say "  ${(q+)_zache_f:t}"
+    done
+fi
+if (( $#_zache_others )); then
+    _zache_say "other formats (remove by hand): $#_zache_others"
+    for _zache_f in $_zache_others; do
+        _zache_say "  ${(q+)_zache_f:t}"
+    done
+fi
+print -r -- 'zache: on'
+print -r -- "store: ${(q+)_zache_part:h}"
+[[ -z ${_zache_counts[comp]-} ]] ||
+    _zache_counts[comp]=$(( _zache_counts[comp] + ${_zache_counts[at]:-0} ))
+print -r -- "records: runs ${_zache_counts[run]:-?}, calls ${_zache_counts[call]:-?}, completions ${_zache_counts[comp]:-?}"
+# Runs and completions hold the failures.
+if (( ${#${(@)_zache_unlisted:#(calls|bundles)}} )); then
+    print -r -- 'failures remembered: ?'
+elif (( _zache_fails == 1 )); then
+    print -r -- "failures remembered: 1; $_zache_fail_said"
+elif (( _zache_fails )); then
+    print -r -- "failures remembered: $_zache_fails; fix each cause, then retry: zache clean run KEY, or zache clean completion NAME or PATH (each listed under details)"
+else
+    print -r -- 'failures remembered: 0'
+fi
+if (( $#_zache_unlisted )); then
+    print -r -- "not listed: ${(j:, :)_zache_unlisted}; see details"
+fi
+if (( _zache_manual )); then
+    print -r -- "bundles: $#_zache_bundle_files, $_zache_manual manual: judged again only after zache bundle update"
+elif (( $#_zache_bundle_files )); then
+    print -r -- "bundles: $#_zache_bundle_files"
+fi
+# Only a store that is truly new gets the first step.
+if [[ ${_zache_counts[run]-} == 0 && ${_zache_counts[call]-} == 0 &&
+      ${_zache_counts[comp]-} == 0 && _zache_fails -eq 0 &&
+      $#_zache_bundle_files -eq 0 && $#_zache_unlisted -eq 0 &&
+      -z $_zache_refused && ${#_zache_told[@]} -eq 0 &&
+      ${#_zache_missed} -eq 0 ]]; then
+    print -r -- 'no records yet: add a zache line to your .zshrc (see the README quick start)'
+    print -r -- 'if it has one: its tool failed (status 2), or this shell did not run the line'
+fi
+for _zache_x in "${(@ok)_zache_missed}"; do
+    print -r -- "not on PATH at its line: ${(q+)_zache_missed[$_zache_x]} (${_zache_x%% *} ${(q+)_zache_x#(run|completion) })"
+done
+# Told once at startup, and scrolled away since.
+for _zache_x in "${_zache_told[@]}"; do
+    print -r -- "zache: $_zache_x"
+done
+[[ -n $_zache_refused ]] && print -r -- "writes: refused: $_zache_refused"
+# The two files every start reads; where no .zwc can be written, no advice.
+if [[ -w $_zache_plugin/lib ]]; then
+    for _zache_f in $_zache_plugin/lib/zache-{command,store}.zsh; do
+        [[ ! -e $_zache_f.zwc || $_zache_f -nt $_zache_f.zwc ]] || continue
+        print -r -- 'not compiled, or updated since: zache compile makes each start faster'
+        break
+    done
+fi
+print -rl -- $_zache_out
+} always {
+    unfunction _zache_say _zache_status_inputs _zache_status_when \
+        _zache_status_judged _zache_status_list _zache_status_stale \
+        _zache_run_entry _zache_call_entry \
+        _zache_comp_entry _zache_run_unnamed
+}

@@ -1,0 +1,94 @@
+# The runners' own zsh, then 5.8.1 (the floor) and 5.9 built from source, as
+# images holding old packages go away; tests/privileged in a container.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # The runners' zsh and macOS move on without a push.
+  schedule:
+    - cron: "17 3 * * 1"
+
+# A newer push ends the run of the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+      # The image leaves zsh's directories writable by all, which compinit refuses.
+      - if: runner.os == 'Linux'
+        run: zsh -fc 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod go-w
+      - run: zsh --version && make test-deps test
+
+  floor:
+    runs-on: ubuntu-latest
+    env:
+      ZSH_VERSIONS: "5.8.1 5.9"
+    steps:
+      - uses: actions/checkout@v7
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: ~/zsh
+          key: zsh-${{ runner.os }}-5.8.1-5.9
+      # A CI job has no terminal for configure's check. Newer compilers refuse these
+      # versions' C but as C89.
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libncurses-dev
+          cd "$RUNNER_TEMP"
+          printf '%s\n' \
+            'b6973520bace600b4779200269b1e5d79e5f505ac4952058c11ad5bbf0dd9919  zsh-5.8.1.tar.xz' \
+            '9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5  zsh-5.9.tar.xz' \
+            > sums
+          for v in $ZSH_VERSIONS; do
+            curl -fsSLO "https://www.zsh.org/pub/old/zsh-$v.tar.xz"
+          done
+          sha256sum -c sums
+          for v in $ZSH_VERSIONS; do
+            tar -xJf "zsh-$v.tar.xz"
+            (cd "zsh-$v" &&
+              ./configure -q CFLAGS='-O2 -std=gnu89' --prefix="$HOME/zsh/$v" --without-tcsetpgrp &&
+              make -s -j4 &&
+              make -s install.bin install.modules install.fns)
+          done
+      # As in native, for the directories either looks in.
+      - run: |
+          for v in $ZSH_VERSIONS; do
+            "$HOME/zsh/$v/bin/zsh" -fc 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod go-w
+          done
+      - run: >-
+          make test-deps test-matrix
+          ZSHS="$HOME/zsh/5.8.1/bin/zsh $HOME/zsh/5.9/bin/zsh"
+
+  # Edits /etc/passwd, so only in a container.
+  privileged:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:24.04
+      # A real full disk.
+      options: --tmpfs /zache-full:size=64k
+    env:
+      ZACHE_PRIVILEGED: container
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq zsh git make procps
+      - uses: actions/checkout@v7
+      # git refuses a checkout another user owns.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: zsh --version && make test-deps && tests/run tests/privileged

@@ -1,0 +1,220 @@
+# Reads the variables a call's function left, into a record's body or -o's
+# script; the body's format is in lib/zache-store.zsh. Loaded at a shell's first call
+# miss or `call -o`, on and off.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# ======================================================================
+# part: miss
+# ======================================================================
+
+# Writes each -v variable's restoring lines into the caller's `_zache_script`. 1
+# at the first that cannot be kept whole, its name in `_zache_x` and the reason
+# in `_zache_why`.
+#
+# Set or not is asked by `+`: under TYPESET_TO_UNSET a variable never assigned
+# has a type too. Attributes come from `typeset -p`, one fork, so those of a
+# later zsh are kept as well; a variable with none forks nothing.
+_zache_call_read() {
+    local _zache_type
+    local -a _zache_type_words _zache_asked
+    local -A _zache_declared
+    for _zache_x in $_zache_call_vars; do
+        # Not nested: inside `(s:-:)`, `(Pt)` gives the value.
+        _zache_type=${(Pt)_zache_x}
+        _zache_type_words=(${(s:-:)_zache_type})
+        (( ${#${(@)_zache_type_words:#(scalar|array|association|local|export|hide|hideval)}} )) &&
+            (( ! ${_zache_type_words[(Ie)tied]} && ! ${_zache_type_words[(Ie)special]} )) &&
+            _zache_asked+=($_zache_x)
+    done
+    (( ! $#_zache_asked )) || _zache_call_declared $_zache_asked
+    for _zache_x in $_zache_call_vars; do
+        _zache_type=${(Pt)_zache_x}
+        if [[ -z $_zache_type ]]; then
+            _zache_script+="    'builtin' 'unset' '--' '$_zache_x'"$'\n'
+            continue
+        fi
+        _zache_type_words=(${(s:-:)_zache_type})
+        if (( ${_zache_type_words[(Ie)tied]} )); then
+            _zache_why='is tied to another variable, which one -v cannot restore'
+        elif (( ${_zache_type_words[(Ie)special]} )); then
+            _zache_why='is special, which only the shell sets'
+        elif [[ $_zache_type_words[1] == float ]] &&
+            [[ ${(P)+_zache_x} == 0 || $(( $_zache_x )) == *(Inf|NaN)* ]]; then
+            _zache_why='is a float whose precision cannot be read (inf, nan or no value)'
+        elif (( ! ${(P)+_zache_x} )) && [[ -n $_zache_call_dest ]]; then
+            _zache_why='is a declaration with no value, which a script does not carry'
+        fi
+        [[ -z $_zache_why ]] || return 1
+        _zache_call_pack $_zache_x || return 1
+    done
+    return 0
+}
+
+_zache_call_out() {
+    local _zache_x _zache_why= _zache_script=
+    local -i _zache_pst
+    if ! _zache_call_read; then
+        print -ru2 -- "zache: call: -v $_zache_x $_zache_why; no file is written: ${(q+)_zache_call_dest}"
+        return 2
+    fi
+    _zache_call_render
+    _zache_from zache-write _zache_put_data call $_zache_call_dest "$_zache_script" ||
+        return 2
+    return 0
+}
+
+# `typeset -p`'s option words for each NAME, into `_zache_declared`. A
+# value's newline is printed quoted, so each declaration is one line;
+# older zsh adds a separate `NAME=(…)` line, passed over.
+_zache_call_declared() {
+    local _zache_line _zache_name
+    local -a _zache_words _zache_opts _zache_names=("$@")
+    for _zache_line in "${(@f)$(builtin typeset -p -- "$@" 2>/dev/null)}"; do
+        _zache_words=(${(s: :)_zache_line})
+        [[ $_zache_words[1] == (typeset|export) ]] || continue
+        # The options end at the name: a value's words may start with `-` too.
+        _zache_opts=(${(M)_zache_words[1]:#export})
+        _zache_words=(${_zache_words[2,-1]})
+        while [[ $_zache_words[1] == -* ]]; do
+            _zache_opts+=(${_zache_words[1]:#-g})
+            _zache_words=(${_zache_words[2,-1]})
+        done
+        _zache_name=${_zache_words[1]%%=*}
+        (( ${_zache_names[(Ie)$_zache_name]} )) && (( ! ${+_zache_declared[$_zache_name]} )) ||
+            continue
+        _zache_declared[$_zache_name]=${(j: :)_zache_opts}
+    done
+}
+
+# NAME's shape in `_zache_shape` and its options in `_zache_attrs`
+# (`,i16,Z5,x`). `typeset -p` does not print everything: hide, hideval and
+# a plain variable's export come from the type word, a float's precision
+# from its text.
+#
+# Then takes the display attributes off, so the value reads as last
+# assigned; `_zache_back` gets the options that restore them, a width only
+# where one was stated. The store's `_zache_display_off` cannot tell that from
+# the type alone, and is not loaded when off.
+_zache_call_attrs() {
+    local _zache_x _zache_c _zache_value _zache_type=${(Pt)1}
+    local -a _zache_type_words=(${(s:-:)_zache_type}) _zache_opts
+    _zache_back=()
+    for _zache_x in ${(s: :)_zache_declared[$1]}; do
+        if [[ $_zache_x == export ]]; then
+            _zache_opts+=(x)
+            continue
+        fi
+        # A number belongs to the letter before it.
+        for _zache_c in ${(s::)_zache_x#-}; do
+            if [[ $_zache_c == [0-9] ]]; then
+                _zache_opts[-1]+=$_zache_c
+            else
+                _zache_opts+=($_zache_c)
+            fi
+        done
+    done
+    _zache_opts=(${_zache_opts:#[aAg]})
+    for _zache_c _zache_x in x export h hide H hideval; do
+        (( ! ${_zache_type_words[(Ie)$_zache_x]} || ${_zache_opts[(Ie)$_zache_c]} )) ||
+            _zache_opts+=($_zache_c)
+    done
+    case $_zache_type_words[1] in
+        (array) _zache_shape=a ;;
+        (association) _zache_shape=A ;;
+        (*)
+            _zache_shape=s
+            if (( ${(P)+1} )); then
+                for _zache_x in ${(M)_zache_opts:#[lu]} ${(M)_zache_opts:#L*} \
+                    ${(M)_zache_opts:#R*} ${(M)_zache_opts:#Z*}; do
+                    _zache_back+=(-$_zache_x)
+                done
+                (( ! $#_zache_back )) || typeset -g +L +R +Z +l +u -- $1
+            fi
+            ;;
+    esac
+    # With the display attributes off: `-EL3` of 12300 reads `1.2`.
+    if [[ $_zache_type_words[1] == float ]] && (( ${(P)+1} )); then
+        _zache_value=${(P)1}
+        if [[ $_zache_value == *[eE]* ]]; then
+            _zache_value=${_zache_value%%[eE]*}
+            if [[ $_zache_value == *.* ]]; then
+                _zache_x=E$(( ${#${_zache_value#*.}} + 1 ))
+            else
+                _zache_x=E1
+            fi
+        else
+            _zache_x=F${#${_zache_value#*.}}
+        fi
+        _zache_opts=(${_zache_opts:#[EF]*} $_zache_x)
+    fi
+    _zache_attrs=${(j::)${(@)_zache_opts/#/,}}
+}
+
+# Appends NAME's lines. A float is kept by 17 digits, its text
+# being rounded. The least 64-bit integer prints as a literal zsh cannot read
+# back, so it is kept as a sum.
+_zache_call_pack() {
+    local _zache_shape _zache_attrs
+    local -a _zache_elems _zache_back _zache_opts
+    _zache_call_attrs $1
+    _zache_script+="    'builtin' 'unset' '--' '$1'"$'\n'
+    if (( ! ${(P)+1} )); then
+        # Declared with no value; in its own frame, as `setopt` would rebuild
+        # the character table.
+        _zache_opts=(${_zache_shape:#s} ${(s:,:)_zache_attrs})
+        _zache_script+="    () { emulate -LR zsh -o no_multibyte -o typeset_to_unset -o no_aliases; typeset -g ${(j: :)${(@)_zache_opts/#/-}} $1 }"$'\n'
+        return 0
+    fi
+    case ${(Pt)1} in
+        (integer*)
+            _zache_elems=($(( $1 )))
+            [[ $_zache_elems[1] != -9223372036854775808 ]] ||
+                _zache_elems=(-9223372036854775807-1)
+            ;;
+        (float*) _zache_elems=($(( $1 ))) ;;
+        (array*) _zache_elems=("${(@P)1}") ;;
+        (association*) _zache_elems=("${(@Pkv)1}") ;;
+        (*) _zache_elems=("${(P)1}") ;;
+    esac
+    (( $#_zache_back )) && typeset -g $_zache_back -- $1
+    # Every word is quoted, so -o's script means the same under the sourcing
+    # shell's aliases and options. readonly comes last, once the value is in.
+    _zache_opts=(${${(s:,:)_zache_attrs}:#r})
+    # A width not given stays so only when the value comes first.
+    _zache_back=(${(M)_zache_opts:#[LRZ]})
+    _zache_opts=(${_zache_opts:#[LRZ]})
+    if (( $#_zache_opts )) || [[ $_zache_shape == A ]]; then
+        _zache_opts[1,0]=(${_zache_shape:#s})
+        _zache_script+="    'builtin' 'typeset' '-g' ${(j: :)${(@qq)${(@)_zache_opts/#/-}}} '$1'"$'\n'
+    fi
+    if [[ $_zache_shape == s ]]; then
+        _zache_script+="    $1=${(qqqq)_zache_elems[1]}"$'\n'
+    elif (( $#_zache_elems > 500 )) && [[ ${(j::)_zache_elems} != *$'\0'* ]]; then
+        # zsh's parse of a list grows with its length squared (20000 words:
+        # seconds), that of one text does not.
+        _zache_script+="    () { $1=(\"\${(@ps:\\0:)1}\") } ${(qqqq)${(pj:\0:)_zache_elems}}"$'\n'
+    else
+        _zache_script+="    $1=(${(j: :)${(@qqqq)_zache_elems}})"$'\n'
+    fi
+    (( ! $#_zache_back )) ||
+        _zache_script+="    'builtin' 'typeset' '-g' ${(j: :)${(@qq)${(@)_zache_back/#/-}}} '$1'"$'\n'
+    [[ $_zache_attrs != *,r(,*|) ]] ||
+        _zache_script+="    'builtin' 'typeset' '-gr' '--' '$1'"$'\n'
+    return 0
+}
+
+# -o's script, around the lines a hit evaluates: a target it cannot replace is
+# refused, as `zache` refuses it before a hit.
+_zache_call_render() {
+    local _zache_name _zache_top
+    _zache_top="# zache call -o: restores ${(j: :)_zache_call_vars} as a call's hit does; made by zache, rewritten at each call"$'\n'
+    _zache_top+="() {"$'\n'"    'builtin' 'emulate' '-LR' 'zsh' '-o' 'no_aliases'"$'\n'
+    for _zache_name in $_zache_call_vars; do
+        _zache_top+="    'builtin' 'test' '-z' \"\${(M)\${:--\${(t)$_zache_name}-}:#*-(readonly|tied|special)-*}\" || {"$'\n'
+        _zache_top+="        'builtin' 'print' '-ru2' '--' \"zache: call: -v $_zache_name is \${(t)$_zache_name}: this script cannot replace a readonly, tied or special variable\""$'\n'
+        _zache_top+="        'builtin' 'return' '3'"$'\n'"    }"$'\n'
+    done
+    _zache_script=$_zache_top$_zache_script"}"$'\n'
+}

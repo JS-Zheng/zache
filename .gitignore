@@ -1,0 +1,4 @@
+# Written by `zache compile`.
+*.zwc
+.zwc-stamp
+__pycache__/

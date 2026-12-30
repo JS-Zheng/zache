@@ -1,0 +1,281 @@
+#!/usr/bin/env zsh
+#
+# tests/bench/compare [-n SHELLS] [-x FILE] [events] [calls] [shells]
+#
+# zache beside the plain lines and the few lines many write by hand: a file,
+# compiled, kept while it is newer (-nt) than the tool. All three parts, or those
+# named:
+#   events  what a start gives after each thing that happens to a tool, the
+#           plain line being right: `right`, `late` (wrong at some starts, then
+#           right by itself), or `wrong` at each of the five starts after it
+#   calls   one cached line with its eval, in µs, on a stand-in tool
+#   shells  a new shell up to its prompt, in ms, by turns: SHELLS of each (20),
+#           with those of fzf, zoxide, starship, direnv and atuin that are on
+#           PATH, then with the completions of kubectl, uv and ruff as well
+# Each is written as its own documents say.
+# -x: a cache of your own beside them: FILE adds its name to `methods`, what loads
+# it to `load`, and defines `line-NAME WORD...`, which puts its line for a tool's
+# command into REPLY, its variables in `vars`. In a scratch HOME.
+emulate -L zsh -o err_return -o no_unset -o pipe_fail -o extended_glob
+zmodload zsh/datetime zsh/system zsh/zpty || return 2
+integer shells=20
+local extra=
+while [[ ${1-} == -[nx] ]]; do
+    case $1 in
+        (-n) [[ ${2-} == [1-9][0-9]# ]] || { print -ru2 -- 'compare: -n takes a number'; return 2 }
+            shells=$2 ;;
+        (-x) [[ -r ${2-} ]] || { print -ru2 -- 'compare: -x takes a file'; return 2 }
+            extra=${2:a} ;;
+    esac
+    shift 2
+done
+local -a parts=("$@")
+(( $#parts )) || parts=(events calls shells)
+[[ -z ${parts:#(events|calls|shells)} ]] || { print -ru2 -- "compare: no part ${parts:#(events|calls|shells)}"; return 2 }
+local root=${0:A:h:h:h} zsh_bin tmp h m
+zsh_bin=$($root/tests/lib/zsh_test_bin) || return 2
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/zache-compare.XXXXXX") && [[ -d $tmp ]] || return 2
+# zsh runs no EXIT trap on a signal left at its default.
+trap 'command rm -rf -- "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+local -a methods=(plain by-hand zache)
+local -a happenings=(upgrade upgrade-built-earlier named-variable-changed failed-once
+    first-start-cut-short runs-a-tool-each-start)
+# How long a method's background jobs may take, in s.
+local -A settle=()
+local -A load=(
+    plain      ':'
+    by-hand    'cached() {
+        local f=~/.cache/${(j:-:)@//\//_}.zsh
+        [[ $f -nt ${commands[$1]} ]] || { "$@" > $f; zcompile $f }
+        source $f
+    }'
+    zache      "source $tmp/zache/zache.plugin.zsh"
+)
+
+prepare() {
+    # Compiled, as a user's is from the second shell on, but not root's.
+    mkdir $tmp/zache
+    cp -R $root/lib $root/functions $root/_zache $root/zache.plugin.zsh $tmp/zache
+    env -i HOME=$tmp PATH=/usr/bin:/bin $zsh_bin -fc "source $tmp/zache/zache.plugin.zsh; zache compile" >/dev/null
+}
+
+# line METHOD [--var NAME]... WORD...: METHOD's line for a tool's command, in REPLY.
+line() {
+    local method=$1
+    local -a vars
+    shift
+    while [[ $1 == --var ]]; do vars+=($1 $2); shift 2; done
+    case $method in
+        (plain)      REPLY="eval \"\$($*)\"" ;;
+        (by-hand)    REPLY="cached $*" ;;
+        (zache)      REPLY="zache run ${vars:+$vars }-- $* && eval \"\$REPLY\"" ;;
+        (*)          line-$method "$@" ;;
+    esac
+}
+
+# new_home NAME: an empty HOME, in $h.
+new_home() {
+    h=$tmp/home-$1
+    command rm -rf -- $h
+    mkdir -p $h/bin $h/.cache
+    chmod 700 $h $h/.cache
+}
+
+# The stand-in tool: its version, and what goes wrong while a file is there.
+tool() {
+    print -r -- "#!/bin/sh
+echo run >> \"\$HOME/runs\"
+[ ! -e \"\$HOME/offline\" ] || { echo 'V=broken'; exit 1; }
+echo 'V=$1'\"\$TOOL_THEME\"
+[ ! -e \"\$HOME/cut\" ] || kill -KILL \$PPID \$\$
+echo 'W=whole'" > $h/bin/.tool
+    chmod +x $h/bin/.tool
+    mv -f $h/bin/.tool $h/bin/tool
+}
+
+# start [NAME=VALUE...]: a shell with the line, told of the names in `named`;
+# what it set, in REPLY.
+local -a named=()
+start() {
+    local REPLY2
+    line $m $named tool init
+    REPLY2=$(env -i HOME=$h PATH=$h/bin:/usr/bin:/bin "$@" $zsh_bin -fc \
+        "$load[$m]; { $REPLY } >/dev/null 2>&1; print -r -- \${V-none} \${W-none}" 2>/dev/null) || :
+    REPLY=$REPLY2
+    sleep ${settle[$m]:-0}
+}
+
+# judge EXPECTED [NAME=VALUE...]: five starts, each against EXPECTED.
+judge() {
+    local expected=$1 got=
+    integer i wrong=0
+    shift
+    for (( i = 0; i < 5; i++ )); do
+        start "$@"
+        if [[ $REPLY == $expected ]]; then
+            got=right
+        else
+            wrong+=1 got=wrong
+        fi
+    done
+    if (( ! wrong )); then
+        REPLY=right
+    elif [[ $got == right ]]; then
+        REPLY="late($wrong)"
+    else
+        REPLY=wrong
+    fi
+}
+
+event() {
+    case $1 in
+        (upgrade)
+            start; start; sleep 0.02; tool v2; judge 'v2 whole' ;;
+        # A package's files often keep the time they were built.
+        (upgrade-built-earlier)
+            start; start; tool v2; touch -t 202001010000 $h/bin/tool; judge 'v2 whole' ;;
+        (named-variable-changed)
+            named=(--var TOOL_THEME); start; start; judge 'v1-dark whole' TOOL_THEME=-dark; named=() ;;
+        (failed-once)
+            : > $h/offline; start; rm $h/offline; judge 'v1 whole' ;;
+        (first-start-cut-short)
+            : > $h/cut; start; rm $h/cut; judge 'v1 whole' ;;
+        (runs-a-tool-each-start)
+            start; start; : > $h/runs; start
+            [[ -s $h/runs ]] && REPLY=yes || REPLY=no ;;
+        (*) event-$1 ;;
+    esac
+}
+
+events() {
+    local e
+    printf '%-24s' event; printf '%-12s' $methods; print
+    for e in $happenings; do
+        printf '%-24s' $e
+        for m in $methods; do
+            new_home events
+            tool v1
+            event $e
+            printf '%-12s' $REPLY
+        done
+        print
+    done
+}
+
+calls() {
+    for m in $methods; do
+        new_home calls
+        tool v1
+        line $m tool init
+        env -i HOME=$h PATH=$h/bin:/usr/bin:/bin $zsh_bin -fc "zmodload zsh/datetime
+            $load[$m]
+            $REPLY
+            sleep ${settle[$m]:-0}
+            typeset -a t
+            repeat 5 do
+                s=\$EPOCHREALTIME
+                repeat 500 do $REPLY; done
+                t+=(\$(( (EPOCHREALTIME - s) * 1e6 / 500 )))
+            done
+            # Not by the (n) flag, which puts 2.8 before 2.18.
+            t=(\$(print -rl -- \$t | LC_ALL=C command sort -n))
+            printf '%-12s%.0f\\n' $m \$t[3]" 2>/dev/null </dev/null || print -r -- "$m: failed"
+    done
+}
+
+# config METHOD SET: METHOD's .zshrc, SET `inits` or `all`. Completions by each one's own way, where it
+# has one; starship's whole script for all but the plain line, whose short one
+# runs starship again.
+config() {
+    local t dump=
+    local -a comps=() inits=()
+    [[ $1 == plain ]] || print -r -- $load[$1]
+    for t in kubectl uv ruff; do
+        [[ $2 == all ]] && (( $+commands[$t] )) || continue
+        if [[ $t == kubectl ]]; then comps+=("$t completion zsh"); else comps+=("$t generate-shell-completion zsh"); fi
+    done
+    (( ! $+commands[fzf] )) || inits+=('fzf --zsh')
+    (( ! $+commands[zoxide] )) || inits+=('--var _ZO_ECHO --var _ZO_RESOLVE_SYMLINKS zoxide init zsh')
+    (( ! $+commands[direnv] )) || inits+=('direnv hook zsh')
+    (( ! $+commands[atuin] )) || inits+=('--var ATUIN_NOBIND atuin init zsh')
+    if (( $+commands[starship] )); then
+        [[ $1 == plain ]] && inits+=('starship init zsh') || inits+=('starship init zsh --print-full-init')
+    fi
+    case $1 in
+        (zache) (( ! $#comps )) || print -rl -- 'zache comp -- '$^comps; dump=' -d "$ZACHE_COMPDUMP"' ;;
+        (*) (( $+functions[comps-$1] )) && comps-$1 $comps || inits=($comps $inits) ;;
+    esac
+    print -r -- "autoload -Uz compinit && compinit$dump"
+    for t in $inits; do
+        [[ $1 == zache ]] || t=${t//--var [^ ]## /}
+        # fzf's recipe.
+        if [[ $1/$t == 'zache/fzf --zsh' ]]; then
+            print -r -- 'zache run --source -- fzf --zsh && source "$REPLY"'
+        # As these two's own documents say.
+        elif [[ $1/$t == plain/(fzf|kubectl)\ * ]]; then
+            print -r -- "source <($t)"
+        else
+            line $1 ${=t}
+            print -r -- $REPLY
+        fi
+    done
+}
+
+# prompt METHOD: the ms from a new shell's start until zsh waits for a key,
+# which turns on bracketed paste. At its HOME, as starship looks about it.
+prompt() {
+    local out= part ms
+    integer fd
+    float s=$EPOCHREALTIME
+    zpty z "cd $tmp/home-$1 && exec env -i HOME=$tmp/home-$1 PATH=${(q)PATH} TERM=xterm-256color LANG=C.UTF-8 $zsh_bin -i"
+    fd=$REPLY
+    # Not `zpty -r`, which reads a byte at a time.
+    until [[ $out == *$'\e[?2004h'* ]]; do
+        sysread -t 20 -i $fd part || { print -ru2 -- "compare: $1: no prompt: ${(V)out}"; return 2 }
+        out+=$part
+    done
+    printf -v ms '%.1f' $(( (EPOCHREALTIME - s) * 1000 ))
+    zpty -w z exit
+    while sysread -t 5 -i $fd part 2>/dev/null; do :; done
+    zpty -d z
+    REPLY=$ms
+}
+
+shells() {
+    local -A times
+    local -a t
+    local plain set
+    integer i
+    for set in inits all; do
+        print -r -- "# $set"
+        times=() plain=
+        for m in $methods; do
+            new_home $m
+            config $m $set > $h/.zshrc
+            repeat 3 do prompt $m; sleep $(( ${settle[$m]:-0} + 0.2 )); done
+        done
+        for (( i = 0; i < shells; i++ )); do
+            for m in $methods; do
+                prompt $m
+                times[$m]+="$REPLY "
+                sleep ${settle[$m]:-0}
+            done
+        done
+        for m in $methods; do
+            t=(${(f)"$(print -rl -- ${=times[$m]} | LC_ALL=C sort -n)"})
+            [[ -n $plain ]] || plain=$t[$(( ($#t + 1) / 2 ))]
+            printf '%-12s%6.1f ms  %4.1fx  (%s-%s)\n' $m $t[$(( ($#t + 1) / 2 ))] $(( plain / t[($#t + 1) / 2] )) $t[1] $t[-1]
+        done
+    done
+}
+
+prepare
+[[ -z $extra ]] || source $extra
+local p
+for p in $parts; do
+    print -r -- "## $p"
+    $p
+done

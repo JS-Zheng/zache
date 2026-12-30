@@ -1,0 +1,122 @@
+#!/usr/bin/env zsh
+#
+# tests/bench/hit [-n CALLS] [-r ROUNDS] [-z ZSH] [-p PLUGIN]... [-o KINDS] [-k]
+#
+# What one hit of each kind costs, in µs: the median round, each a loop of
+# CALLS in a fresh shell, less the loop's own cost. Several -p compare those
+# checkouts, their rounds alternating. A loop in which any producer ran is
+# an error. -o times only the kinds named, comma-separated. -k keeps the scratch
+# directory. Take absolute numbers from a
+# quiet host only.
+emulate -L zsh -o err_return -o no_unset
+
+local calls=3000 rounds=5 keep=0 opt root=${0:A:h:h:h} zsh_bin
+local -a plugins only
+while getopts 'n:r:z:p:o:k' opt; do
+    case $opt in
+        (n) calls=$OPTARG ;;
+        (r) rounds=$OPTARG ;;
+        (z) export ZSH_TEST_BIN=$OPTARG ;;
+        (p) plugins+=(${OPTARG:A}) ;;
+        (o) only=(${(s:,:)OPTARG}) ;;
+        (k) keep=1 ;;
+        (*) print -ru2 -- 'usage: tests/bench/hit [-n CALLS] [-r ROUNDS] [-z ZSH] [-p PLUGIN]... [-o KINDS] [-k]'; return 2 ;;
+    esac
+done
+zsh_bin=$($root/tests/lib/zsh_test_bin) || return 2
+(( $#plugins )) || plugins=($root)
+
+local dir=$(mktemp -d "${TMPDIR:-/tmp}/zache-hit.XXXXXX") i p
+[[ -n $dir && -d $dir ]] || return 2
+# zsh runs no EXIT trap on a signal left at its default.
+(( keep )) || trap 'command rm -rf -- $dir' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for (( i = 1; i <= $#plugins; i++ )); do
+    p=$plugins[i]
+    mkdir -p $dir/$i/home/bin $dir/$i/plugin
+    cp -R $p/lib $p/functions $p/zache.plugin.zsh $dir/$i/plugin/
+    command rm -f -- $dir/$i/plugin/lib/*.zwc(N) $dir/$i/plugin/functions/*.zwc(N)
+    print -r -- '#!/bin/sh
+echo "$0" >> "$HOME/log"
+printf "%s\n" "#compdef ${0##*/}" "_${0##*/}() { : }"' > $dir/$i/home/bin/tool
+    print -r -- '#!/bin/sh
+echo "$0" >> "$HOME/log"
+echo "x=1"' > $dir/$i/home/bin/gen
+    chmod +x $dir/$i/home/bin/tool $dir/$i/home/bin/gen
+    print 1 > $dir/$i/home/conf
+done
+
+print -r -- '
+emulate -L zsh
+zmodload zsh/datetime
+. $PLUGIN/zache.plugin.zsh
+mk() { print -r -- mk >> $HOME/log; typeset -g S=1; typeset -gA A=(k v) }
+mu() { print -r -- mu >> $HOME/log; typeset -g U1=1 U2=2 }
+ml() { print -r -- ml >> $HOME/log; L=1 }
+lc() { local L; unset L; zache call -v L kl -- ml }
+kinds=(
+    "zache which tool"
+    "zache run kr -- gen a"
+    "zache run -- gen b"
+    "zache run --path --file $HOME/conf kp -- gen c"
+    "zache run --source --file $HOME/conf ks -- gen d"
+    "zache completion _tool -- tool"
+    "zache completion --at $HOME/at/_tool -- tool"
+    "zache call -v S -v A --cmd gen --file $HOME/conf kc -- mk"
+    "unset U1 U2; zache call -v U1 -v U2 ku -- mu"
+    "lc"
+    "zache run --file $HOME/conf --var HOME --cmd tool ki -- gen e"
+    "zache run --var NOT_SET_1 --var NOT_SET_2 kn -- gen f"
+)
+names=(which run run-implicit run-path run-source completion completion-at call call-absent call-local run-inputs run-unset)
+only=(${=ONLY})
+for (( n = $#kinds; n; n-- )); do
+    (( ! $#only || ${only[(Ie)$names[n]]} )) || { kinds[n]=(); names[n]=() }
+done
+mkdir -p $HOME/at
+for k in $kinds; do eval $k; eval $k; done >/dev/null 2>&1
+: > $HOME/log
+empty() { }
+# In this shell, not a subshell: a forked child on macOS pays for the
+# time-zone lookup again.
+t() {
+    local -F s=$EPOCHREALTIME; local i
+    for (( i = 0; i < CALLS; i++ )); do eval $1; done
+    typeset -gF T=$(( (EPOCHREALTIME - s) * 1e6 / CALLS ))
+}
+t empty; base=$T
+for (( n = 1; n <= $#kinds; n++ )); do
+    t $kinds[n]
+    print -r -- $names[n] $(( T - base ))
+done
+[[ ! -s $HOME/log ]] || { print -ru2 -- "a timed call missed: $(<$HOME/log)"; exit 1 }
+' > $dir/child.zsh
+
+local r
+for (( r = 1; r <= rounds; r++ )); do
+    for (( i = 1; i <= $#plugins; i++ )); do
+        env -i HOME=$dir/$i/home PATH=$dir/$i/home/bin:/usr/bin:/bin \
+            PLUGIN=$dir/$i/plugin CALLS=$calls \
+            $zsh_bin -fc ". $dir/$i/plugin/zache.plugin.zsh; zache compile >/dev/null" &&
+        env -i HOME=$dir/$i/home PATH=$dir/$i/home/bin:/usr/bin:/bin \
+            PLUGIN=$dir/$i/plugin CALLS=$calls ONLY="$only" \
+            $zsh_bin -f $dir/child.zsh > $dir/$i/round.$r
+    done
+done
+
+print -r -- "$zsh_bin, $calls calls, median of $rounds rounds, µs per hit; load: $(uptime | sed 's/.*averages*: *//')"
+local -a row
+local name
+printf '%-14s' kind; for p in $plugins; do printf ' %12s' ${p:t}; done; print
+for name in which run run-implicit run-inputs run-unset run-path run-source completion completion-at call call-absent call-local; do
+    (( ! $#only || ${only[(Ie)$name]} )) || continue
+    printf '%-14s' $name
+    for (( i = 1; i <= $#plugins; i++ )); do
+        # Not by the (n) flag, which puts 2.8 before 2.18.
+        row=($(command awk -v k=$name '$1 == k { print $2 }' $dir/$i/round.*(N) | LC_ALL=C command sort -n))
+        printf ' %12.1f' $row[(( ($#row + 1) / 2 ))]
+    done
+    print
+done
+(( ! keep )) || print -r -- "kept: $dir"

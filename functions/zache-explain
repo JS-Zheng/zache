@@ -1,0 +1,412 @@
+# zache explain run|call|completion KEY
+# zache explain completion --at PATH
+#
+# Compares a record's state line with the one its inputs give now, as a hit
+# does. Runs no producer and no function.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+local _zache_key _zache_file _zache_judged= _zache_what _zache_prefix \
+    _zache_cmd _zache_record_name _zache_vtext _zache_why= _zache_cause _zache_runs \
+    _zache_near _zache_place= _zache_at_path= _zache_at_rec= _zache_retry _zache_fail_beside= \
+    _zache_failure= _zache_beside_why= _zache_at_file=
+local -a _zache_found_names _zache_fs _zache_ns
+local -i _zache_i _zache_read_status _zache_no_producer=0
+
+_zache_explain_invalid() {
+    if [[ $_zache_prefix == call ]]; then
+        print -r -- "$_zache_what: $_zache_why; the next call runs the function, whose success replaces it; a failure keeps nothing, leaving it"
+    else
+        print -r -- "$_zache_what: $_zache_why; the next call produces it again"
+    fi
+}
+
+# Says what a call making the record would do; docs/reference.md's explain
+# section states the same cases.
+_zache_explain_absent() {
+    local _zache_why _zache_kept_what='a record'
+    local _zache_does="a call making it runs the $_zache_runs"
+    # A tool not found is silent at a start, so this is where it is told.
+    local _zache_none='its tool was not on PATH at the line (status 1, no message) or failed (status 2)'
+    [[ $_zache_prefix != call ]] ||
+        _zache_none='its function failed, or set what a call cannot keep'
+    _zache_none="  made at a start but kept nothing? $_zache_none"
+    [[ $_zache_prefix != comp ]] || _zache_kept_what='the file'
+    if [[ $_zache_prefix == comp && -z $_zache_place &&
+          $_zache_key != _* ]]; then
+        print -r -- "$_zache_what: absent; no call makes it, as a _name is $_zache_name_rule"
+    elif [[ -n $_zache_place ]]; then
+        print -r -- "$_zache_what: absent; $_zache_does and writes the file"
+        print -r -- $_zache_none
+    elif _zache_cli_judge store; then
+        print -r -- "$_zache_what: absent; $_zache_does and keeps $_zache_kept_what"
+        print -r -- $_zache_none
+    else
+        print -r -- "$_zache_what: absent; $_zache_does but keeps nothing, as the store refuses its tmp/ directory:"
+        print -r -- "  $_zache_why"
+    fi
+}
+
+_zache_explain_args() {
+    case ${_zache_short[${1-}]:-${1-}} in
+        (run|call|completion)
+            _zache_cmd=${_zache_short[$1]:-$1}
+            shift
+            if (( ${@[(Ie)--]} )); then
+                _zache_usage explain 'takes a key, not a whole call: run|call|completion <key>, or completion --at <path>, as status names the record'
+                return 3
+            elif [[ $_zache_cmd == completion && ${1-} == --at ]]; then
+                if (( $# > 2 )); then
+                    _zache_usage explain "--at takes one path, and nothing after it: ${(q+)3}"
+                    return 3
+                fi
+                _zache_cli_load || return
+                # The parse's own words, but for a name it takes for a call's.
+                if ! _zache_request_place --at "${2-}"; then
+                    _zache_usage explain $_zache_why
+                    return 3
+                elif ! _zache_cli_parses completion --at "$2" -- x; then
+                    _zache_usage explain "with --at the file's name is the _name: $_zache_name_rule: ${(q+)2:t}"
+                    return 3
+                fi
+                _zache_place=$2 _zache_record_name=$_zache_at_rec
+                argv=(place)
+            elif [[ ${1-} == -?* ]]; then
+                _zache_usage explain "unknown option: ${(q+)1}"
+                return 3
+            fi
+            ;;
+        (--|'') ;;
+        (-?*)
+            _zache_usage explain "unknown option: ${(q+)1}"
+            return 3
+            ;;
+        (*)
+            _zache_usage explain "unknown subcommand: ${(q+)1}; takes run|call|completion <key>, as status names the record"
+            return 3
+            ;;
+    esac
+    if [[ -z $_zache_cmd ]] || (( $# != 1 )) || [[ -z $1 ]]; then
+        _zache_usage explain 'takes run|call|completion <key>, or completion --at <path>'
+        return 3
+    fi
+    _zache_key=$1
+    if [[ -n $_zache_place ]]; then
+        _zache_what="completion --at ${(q+)_zache_place}"
+    else
+        _zache_what="$_zache_cmd ${(q+)_zache_key}"
+    fi
+    [[ -z $_zache_place ]] || return 0
+    _zache_cli_load || return
+    if [[ $_zache_cmd == completion ]]; then
+        _zache_explain_name $_zache_key
+    else
+        _zache_explain_key $_zache_key
+    fi
+}
+
+_zache_explain_record() {
+    case $_zache_prefix in
+        (run) _zache_explain_read run $_zache_key producer || return ;;
+        (call) _zache_explain_read call $_zache_key function || return ;;
+        (comp) _zache_comp_explain ;;
+    esac
+    # Listed but absent to the reader: a dangling symlink.
+    if (( _zache_read_status == 2 )) ||
+        { (( _zache_read_status == 1 )) && [[ -n $_zache_file ]] &&
+          [[ -e $_zache_file || -L $_zache_file ]] }; then
+        if ! _zache_cli_verdict "$_zache_file" $_zache_read_status; then
+            print -r -- "$_zache_what: $_zache_why"
+        else
+            [[ $_zache_prefix != run ]] || _zache_run_gone
+            _zache_explain_invalid
+        fi
+        return 0
+    fi
+    if (( _zache_read_status == 1 )); then
+        _zache_explain_absent
+        # The key itself is not listed: a listed one was unreadable, above.
+        if [[ $_zache_prefix == comp && -z $_zache_place ]]; then
+            _zache_comp_hint ${(b)_zache_key}
+        elif [[ -n $_zache_near ]]; then
+            _zache_entries $_zache_prefix
+            _zache_found_names=(${(M)_zache_ns:#${~_zache_near}})
+            (( $#_zache_found_names )) &&
+                print -r -- "  keys sharing ${(q+)_zache_key%%:*}: ${(j:, :)${(@q+)_zache_found_names}}"
+        fi
+        return 0
+    fi
+    if ! _zache_line_items $_zache_judged; then
+        print -r -- "$_zache_what: a state line this zache does not read"
+        return 0
+    fi
+    _zache_state_now look $_zache_cmd $_zache_at_path || _zache_no_producer=1
+    # A hit falls to the failure when the file is of another state.
+    if [[ -n $_zache_fail_beside && $_zache_now != "$_zache_judged" ]] &&
+       _zache_explain_beside; then
+        _zache_fail_beside=
+    fi
+    _zache_explain_judge
+    if [[ -z $_zache_fail_beside ]]; then
+        :
+    elif [[ $_zache_now == "$_zache_judged" ]]; then
+        print -r -- "  a failure is kept beside it, of another call or state, not read by the recorded call"
+    else
+        print -r -- "  a failure of another state is kept beside it${_zache_beside_why:+, $_zache_beside_why}"
+    fi
+    return 0
+}
+
+# 0 when only variables and functions differ. A config may change those after
+# the call (brew's line sets PATH, a probe is unfunctioned), which no start sees.
+_zache_explain_shell_only() {
+    [[ $_zache_item_id == "$_zache_now_id" ]] || return 1
+    for (( _zache_i = 1; _zache_i <= $#_zache_item_kinds; _zache_i++ )); do
+        [[ $_zache_item_kinds[_zache_i] == [VF] ]] && continue
+        [[ $_zache_item_names[_zache_i] == "$_zache_now_names[_zache_i]" &&
+           $_zache_item_values[_zache_i] == "$_zache_now_values[_zache_i]" &&
+           $_zache_item_stats[_zache_i] == "$_zache_now_stats[_zache_i]" ]] ||
+            return 1
+    done
+    return 0
+}
+
+_zache_explain_judge() {
+    local _zache_stale_by='for the recorded call' _zache_unless= _zache_hint=
+    local -a _zache_w
+    _zache_rec_words
+    if _zache_explain_shell_only; then
+        _zache_stale_by='in this shell'
+        _zache_unless=', unless the config changes what differs only after the call'
+    fi
+    if [[ $_zache_now == "$_zache_judged" &&
+          $_zache_now_code == "$_zache_rec_code" ]]; then
+        if [[ -n $_zache_failure || $_zache_rec_type == x ]]; then
+            _zache_fail_retry $_zache_cmd ${_zache_place:-$_zache_key}
+            print -r -- "$_zache_what: $_zache_cause for the recorded call; $_zache_retry, or --force once"
+        else
+            print -r -- "$_zache_what: current for the recorded call; a start making it uses the record"
+            # Asked of a record that looks right, the cause is one of these.
+            if [[ $_zache_prefix != comp ]]; then
+                _zache_hint='still wrong? an input not listed is not checked, and a line sharing the key replaces the record'
+            elif [[ -z $_zache_place ]]; then
+                _zache_hint='Tab does not offer it? compinit must run after the call, on $ZACHE_COMPDUMP, and no earlier fpath directory hold the name'
+            fi
+        fi
+    elif (( _zache_no_producer )); then
+        print -r -- "$_zache_what: its producer is not found now; a start making it runs nothing"
+    elif [[ -n $_zache_failure || $_zache_rec_type == x ]]; then
+        print -r -- "$_zache_what: stale $_zache_stale_by, which $_zache_cause; a start making it runs the $_zache_runs again$_zache_unless"
+    else
+        print -r -- "$_zache_what: stale $_zache_stale_by; a start making it runs the $_zache_runs again$_zache_unless"
+    fi
+    if [[ $_zache_now != "$_zache_judged" && $_zache_cmd == completion ]]; then
+        local -a _zache_bundle_files _zache_bundle_names _zache_bundle_modes
+        _zache_bundle_records
+        (( ! ${_zache_bundle_modes[(Ie)manual]} )) ||
+            _zache_hint='if a manual bundle holds this line, it judges it again only after zache bundle update'
+    fi
+    print -r -- "  call: zache $_zache_cmd ${(j: :)${(@q+)_zache_w}}"
+    _zache_cli_at_file
+    _zache_explain_inputs
+    [[ -z $_zache_hint ]] || print -r -- "  $_zache_hint"
+}
+
+# The two lines hold the same inputs in one order, so they match by index.
+_zache_explain_inputs() {
+    local _zache_n _zache_r _zache_s _zache_t _zache_old
+    local -i _zache_same
+    [[ $_zache_item_id == "$_zache_now_id" ]] ||
+        print -r -- "  identity: was ${(q+)_zache_item_id}, now ${(q+)_zache_now_id}"
+    for (( _zache_i = 1; _zache_i <= $#_zache_item_kinds; _zache_i++ )); do
+        _zache_n=${(q+)_zache_item_names[_zache_i]}
+        _zache_r=$_zache_item_values[_zache_i] _zache_s=$_zache_now_values[_zache_i]
+        _zache_same=0
+        [[ $_zache_r == "$_zache_s" &&
+           $_zache_item_stats[_zache_i] == "$_zache_now_stats[_zache_i]" ]] &&
+            _zache_same=1
+        case $_zache_item_kinds[_zache_i] in
+            (c)
+                if (( _zache_same )) && [[ $_zache_r == - ]]; then
+                    print -r -- "  command $_zache_n: absent, unchanged"
+                elif (( _zache_same )); then
+                    print -r -- "  command $_zache_n: ${(q+)_zache_r}, unchanged"
+                elif [[ $_zache_r == - ]]; then
+                    print -r -- "  command $_zache_n: was absent, now ${(q+)_zache_s}"
+                elif [[ $_zache_s == - ]]; then
+                    print -r -- "  command $_zache_n: was ${(q+)_zache_r}, now absent"
+                elif [[ $_zache_r != "$_zache_s" ]]; then
+                    print -r -- "  command $_zache_n: was ${(q+)_zache_r}, now ${(q+)_zache_s}"
+                else
+                    print -r -- "  command $_zache_n: ${(q+)_zache_r} changed (inode, size or time)"
+                fi
+                ;;
+            (V)
+                _zache_var_text "$_zache_r" $_zache_cmd
+                if (( _zache_same )); then
+                    print -r -- "  variable $_zache_n: $_zache_vtext, unchanged"
+                else
+                    _zache_old=$_zache_vtext
+                    _zache_var_text "$_zache_s" $_zache_cmd
+                    print -r -- "  variable $_zache_n: was $_zache_old, now $_zache_vtext"
+                fi
+                ;;
+            # This shell's function may differ from the start's, or be absent.
+            (F)
+                [[ $_zache_now_code == "$_zache_rec_code" ]] || _zache_same=0
+                if (( _zache_same )); then
+                    print -r -- "  function $_zache_n: unchanged"
+                elif [[ $_zache_s == - ]]; then
+                    print -r -- "  function $_zache_n: not defined in this shell"
+                else
+                    print -r -- "  function $_zache_n: its code differs in this shell"
+                fi
+                ;;
+            # The path given may be the recorded one in another case.
+            (a)
+                _zache_t=${(q+)_zache_now_names[_zache_i]}
+                [[ $_zache_item_names[_zache_i] == "$_zache_now_names[_zache_i]" ]] ||
+                    print -r -- "  place: was $_zache_n, now $_zache_t"
+                case $_zache_at_file:$_zache_r in
+                    (hidden:*) _zache_t+=': cannot be reached: a directory above it cannot be entered' ;;
+                    (gone:-) _zache_t+=': absent, unchanged' ;;
+                    (gone:*) _zache_t+=': gone since zache wrote it' ;;
+                    (*:-) _zache_t+=': was absent, now present' ;;
+                    (same:*) _zache_t+=': as zache wrote it, unchanged' ;;
+                    (*) _zache_t+=': changed since zache wrote it (inode, size or time)' ;;
+                esac
+                print -r -- "  file $_zache_t"
+                ;;
+            (*)
+                _zache_t=${_zache_kind_nouns[$_zache_item_kinds[_zache_i]]-}
+                [[ -n $_zache_t ]] || continue
+                if (( _zache_same )) && [[ $_zache_r == - ]]; then
+                    print -r -- "  $_zache_t $_zache_n: absent, unchanged"
+                elif (( _zache_same )); then
+                    print -r -- "  $_zache_t $_zache_n: unchanged"
+                elif [[ $_zache_r == - ]]; then
+                    print -r -- "  $_zache_t $_zache_n: was absent, now present"
+                elif [[ $_zache_s == - ]]; then
+                    print -r -- "  $_zache_t $_zache_n: was present, now absent"
+                else
+                    print -r -- "  $_zache_t $_zache_n: changed (inode, size or time)"
+                fi
+                ;;
+        esac
+    done
+}
+
+# 0 when the failure beside a valid file is of its state now; it then becomes
+# the record judged.
+_zache_explain_beside() {
+    local -i _zache_rc=0
+    _zache_beside_why=
+    () {
+        local _zache_why _zache_cause $_zache_fields_rec $_zache_fields_item \
+            $_zache_fields_now
+        local -a $_zache_lists_item $_zache_lists_now
+        _zache_rec_read comp $_zache_fail_beside 2>/dev/null || _zache_rc=$?
+        if (( _zache_rc )); then
+            _zache_cli_verdict $_zache_part/comp/$_zache_fail_beside $_zache_rc
+            _zache_beside_why=$_zache_why
+            return 1
+        fi
+        _zache_fail_cause comp $_zache_rec_body
+        _zache_beside_why=$_zache_cause
+        _zache_line_items $_zache_rec_state || return 1
+        _zache_state_now look $_zache_cmd $_zache_at_path
+        [[ $_zache_now == "$_zache_rec_state" ]]
+    } || return 1
+    _zache_file=$_zache_part/comp/$_zache_fail_beside _zache_failure=1
+    _zache_rec_read comp $_zache_fail_beside 2>/dev/null || return 1
+    _zache_fail_cause comp $_zache_rec_body
+    _zache_judged=$_zache_rec_state
+    _zache_line_items $_zache_judged
+    _zache_no_producer=0
+    _zache_state_now look $_zache_cmd $_zache_at_path || _zache_no_producer=1
+}
+
+# A typed key or a hashed name from status, in `_zache_record_name`.
+_zache_explain_key() {
+    if [[ $1 == +[0-9a-f](#c8) ]]; then
+        _zache_record_name=$1
+    elif ! _zache_cli_parses run "$1" -- x; then
+        _zache_usage explain "a key is $_zache_key_rule, or a hashed name from status: ${(q+)1}"
+    else
+        _zache_record_name=$1
+    fi
+}
+
+# Reads DIR's record KEY into explain's variables; `_zache_near` is a pattern
+# for keys sharing KEY's first segment.
+_zache_explain_read() {
+    _zache_explain_key $2 || return
+    _zache_file=$_zache_part/$1/$_zache_record_name _zache_read_status=0 \
+        _zache_runs=$3
+    [[ $2 == +* ]] && _zache_near= || _zache_near="(${(b)2%%:*}|${(b)2%%:*}:*)"
+    _zache_rec_read $1 $_zache_record_name 2>/dev/null ||
+        _zache_read_status=$?
+    (( _zache_read_status )) && return 0
+    _zache_judged=$_zache_rec_state
+    [[ $_zache_rec_type != x ]] || _zache_fail_cause run $_zache_rec_body
+    return 0
+}
+
+# NAME's rule but for a missing `_`, which gets a hint instead.
+_zache_explain_name() {
+    if [[ $1 == */* ]]; then
+        _zache_usage explain "a _name is $_zache_name_rule; a file of your own is explain completion --at PATH: ${(q+)1}"
+    elif [[ -z $1 ]] || ! _zache_cli_parses completion "_${1#_}" -- x; then
+        _zache_usage explain "a _name is $_zache_name_rule: ${(q+)1}"
+    fi
+}
+
+# Reads a completion's file, or its kept failure when there is no valid file.
+# `-L` too, to find a dangling symlink as a listing does.
+_zache_comp_explain() {
+    [[ -n $_zache_place ]] || _zache_record_name=$_zache_key
+    _zache_read_status=0 _zache_runs=producer _zache_near= _zache_file=
+    if [[ -e $_zache_part/comp/$_zache_record_name || -L $_zache_part/comp/$_zache_record_name ]]; then
+        _zache_file=$_zache_part/comp/$_zache_record_name
+        _zache_rec_read comp $_zache_record_name 2>/dev/null || _zache_read_status=$?
+    else
+        _zache_read_status=1
+    fi
+    local _zache_fail_file=$_zache_part/comp/.$_zache_record_name
+    if [[ -n $_zache_record_name &&
+          ( -e $_zache_fail_file || -L $_zache_fail_file ) ]]; then
+        if [[ -z $_zache_file ]] || (( _zache_read_status == 2 )); then
+            _zache_file=$_zache_fail_file \
+                _zache_read_status=0 _zache_failure=1
+            _zache_rec_read comp .$_zache_record_name \
+                2>/dev/null || _zache_read_status=$?
+            (( _zache_read_status )) || _zache_fail_cause comp $_zache_rec_body
+        elif (( ! _zache_read_status )); then
+            _zache_fail_beside=.$_zache_record_name
+        fi
+    fi
+    (( _zache_read_status )) || _zache_judged=$_zache_rec_state
+    return 0
+}
+
+# These helpers are explain's alone.
+{
+_zache_explain_args "$@" || return
+_zache_cli_load || return
+local $_zache_fields_rec $_zache_fields_item $_zache_fields_now
+local -a $_zache_lists_item $_zache_lists_now
+_zache_prefix=${_zache_cmd/#completion/comp}
+
+if ! _zache_cli_judge $_zache_prefix list; then
+    print -ru2 -- "zache: explain: $_zache_why"
+    return 2
+fi
+_zache_explain_record || return
+} always {
+    unfunction _zache_explain_invalid _zache_explain_absent \
+        _zache_explain_args _zache_explain_record \
+        _zache_explain_shell_only _zache_explain_judge \
+        _zache_explain_inputs _zache_explain_beside \
+        _zache_explain_key _zache_explain_read _zache_explain_name \
+        _zache_comp_explain
+}

@@ -1,0 +1,297 @@
+# zache-help help [COMMAND] | version | nocmd WORD
+#
+# Usage texts, a summary of docs/reference.md. `nocmd` is the line for an
+# unknown command.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases -o local_options -o local_traps
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# Set at each release.
+local _zache_version=0.1.0
+local _zache_ref=$_zache_plugin/docs/reference.md
+# The one list of commands: tests compare the dispatch, `_zache` and the
+# reference with it.
+local -a _zache_commands
+_zache_commands=(run completion call which brew bundle status explain clean compile init help)
+local _zache_list="the commands: ${(j:, :)_zache_commands}"
+local _zache_nocmd="no such command; $_zache_list"
+
+case $1 in
+    (version)
+        print -r -- "zache $_zache_version"
+        print -r -- "zsh $ZSH_VERSION ($MACHTYPE-$VENDOR-$OSTYPE)"
+        return 0
+        ;;
+    (nocmd)
+        if [[ -z $2 ]]; then
+            _zache_usage 'no command' "$_zache_list; 'zache help' tells more"
+        else
+            local _zache_q
+            _zache_quote $2
+            _zache_usage $_zache_q $_zache_nocmd
+        fi
+        return 3
+        ;;
+esac
+if (( $# > 2 )); then
+    _zache_usage help 'takes one command at most'
+    return 3
+fi
+
+local _zache_inputs='
+Inputs (run again when one of these changes):
+  -c, --cmd NAME      another program, installed or not
+  -f, --file PATH     a file, by absolute path; it may be missing
+  -V, --var NAME      a variable; must be exported for run and completion'
+local _zache_record_help="$_zache_inputs
+Caching:
+  --force             run COMMAND now, even if the cache is up to date
+  --keep-failure      cache a failure: return 2 until an input changes"
+
+case ${_zache_short[${2-}]:-${2-}} in
+    ('')
+        # Each line starts with `_zache`'s description, compared by a test.
+        if (( $# == 2 )); then
+            _zache_usage help "'': $_zache_nocmd"
+            return 3
+        fi
+        print -r -- "zache $_zache_version: a cache for the setup code your tools print
+
+Usage: zache <command> [args...]
+
+Caching:
+  run         cache a command's output: zache run -- tool init && eval \"\$REPLY\"
+  completion  cache a generated completion as a file on fpath
+  call        run a function once and cache the variables it sets
+  which       find the path of a program without forking
+  brew        cache brew shellenv: zache brew shellenv && eval \"\$REPLY\"
+  bundle      load a list of completions from a file
+Inspecting and maintaining:
+  status      show what is cached
+  explain     show what changed since a tool last ran
+  clean       delete cache entries
+  compile     compile zache's own files so that it loads faster
+  init        check the store and set up fpath
+  help        show the commands, or how to use one (also: -h, --help)
+  --version   print the versions of zache and zsh
+
+Short names: r, comp, c, w, st, ex.
+Exit statuses: 0 done, 1 missing (a command, or compile --check's
+.zwc), 2 not done, 3 bad usage.
+
+Run 'zache help COMMAND' or 'zache COMMAND --help' for details.
+Full reference: $_zache_ref"
+        ;;
+    (run)
+        print -r -- "Usage: zache run [options] [KEY] -- COMMAND [ARGS...]
+       zache run -o PATH [-v NAME] -- COMMAND [ARGS...]
+
+Runs COMMAND and caches its output. Later calls return the cached output
+until an input changes. The output is stored in REPLY:
+
+  zache run -- zoxide init zsh && eval \"\$REPLY\"
+
+The default KEY is made from the command, here zoxide:init:zsh. Set one
+if the arguments change over time, like a version number.
+
+Output:
+  -v NAME             store the output in NAME instead of REPLY
+  --path              store the output as a file and its path in REPLY
+  --source            like --path, but compiled, for 'source \"\$REPLY\"'
+  -o PATH             write the output to PATH every time, without caching
+$_zache_record_help
+
+Returns 0 on success, 1 if COMMAND is not installed, 2 if COMMAND failed
+(or its failure is cached), the -o file could not be written or the
+output could not be compiled (--source), 3 on bad usage.
+More: $_zache_ref#run"
+        ;;
+    (completion)
+        print -r -- "Usage: zache completion [options] [_NAME] -- COMMAND [ARGS...]
+       zache completion --at /DIR/_NAME [options] -- COMMAND [ARGS...]
+       zache completion -o PATH/_NAME [-v NAME] -- COMMAND [ARGS...]
+
+Caches the completion that COMMAND prints as a file named _NAME, in a
+directory on fpath. Put it before compinit:
+
+  zache comp -- rg --generate complete-zsh
+
+The default _NAME is made from the command, here _rg.
+
+Output:
+  --at /DIR/_NAME     save the file at this path instead
+  -o PATH             write the file to PATH every time, without caching
+  -v NAME             with -o: store the path of the file in NAME
+$_zache_record_help
+
+Returns 0 on success, 1 if COMMAND is not installed, 2 if COMMAND failed,
+its output has no #compdef (not checked with -o) or the -o or --at file
+could not be written, 3 on bad usage.
+More: $_zache_ref#completion"
+        ;;
+    (call)
+        print -r -- "Usage: zache call -v NAME... [options] [KEY] -- FUNCTION [ARGS...]
+       zache call -o PATH -v NAME... -- FUNCTION [ARGS...]
+
+Runs FUNCTION and caches the variables it sets. Later calls restore them,
+including their types and attributes, until an input changes. FUNCTION
+also runs again when you edit it:
+
+  zache call -v _fzf_version -c fzf -- _fzf_probe
+
+Output:
+  -v NAME             a variable that FUNCTION sets (can be repeated)
+  -o PATH             write the variables to PATH every time, without caching
+$_zache_inputs
+Caching:
+  --force             run FUNCTION now, even if the cache is up to date
+
+Returns 0 on success, FUNCTION's status if it fails, 2 if a file could not
+be written or -o does not support a variable, 3 on bad usage.
+More: $_zache_ref#call"
+        ;;
+    (which)
+        print -r -- "Usage: zache which [-v NAME] [--] COMMAND
+
+Finds the path of a program without forking and stores it in REPLY
+(or NAME):
+
+  zache which -v fzf_bin fzf || return
+
+Returns 0 if found, 1 if not installed, 3 on bad usage.
+More: $_zache_ref#which"
+        ;;
+    (status)
+        print -r -- "Usage: zache status
+
+Shows what is cached: every entry with its command and inputs, the
+completions and bundles, and the caches of other hosts and zsh versions.
+
+Returns 0 (even if part of the store is refused; the output says so),
+2 if zache is off, 3 on bad usage.
+More: $_zache_ref#status"
+        ;;
+    (explain)
+        print -r -- "Usage: zache explain run|call|completion KEY
+       zache explain completion --at PATH
+
+Shows whether the next shell will use a cache entry and which of its inputs
+have changed. It compares them with the PATH, exported variables and
+functions of this shell, and doesn't run anything.
+
+'zache status' lists the keys. If you didn't set one, it is made from the
+command (zoxide:init:zsh) or is a hash of it (+1a2b3c4d). It cannot see whether a
+start refused a variable a call sets: the start prints a line about it,
+and status repeats it.
+
+Returns 0 on success, 2 if zache is off or the store is refused, 3 on bad
+usage. It takes a key, not the whole command.
+More: $_zache_ref#explain"
+        ;;
+    (clean)
+        print -r -- "Usage: zache clean run|call|completion [--] PATTERN...
+       zache clean run|call|completion --all
+       zache clean --all | --others
+
+Deletes cache entries. The next shell creates them again. Use the names
+that 'zache status' shows:
+  a key or _name        clean run zoxide:init:zsh
+  a hash                clean run +1a2b3c4d ('+*' for all hashes)
+  a path                as shown by status
+  a zsh pattern         clean run 'fzf:*'
+  SUBCOMMAND --all      all entries of that subcommand
+  --all                 everything, including bundles
+  --others              the caches of other hosts and zsh versions
+
+Completions from a bundle are created again when the bundle is loaded.
+
+Returns 0 on success (even if a pattern matches nothing), 2 if something
+could not be deleted, the store is refused or zache is off, 3 on bad usage.
+More: $_zache_ref#clean"
+        ;;
+    (compile)
+        print -r -- "Usage: zache compile [--check | --clean]
+
+Compiles zache's own files so that it loads faster. An interactive shell
+does this automatically after an install or update, unless you don't own
+zache's directory, you are root, or you set zstyle ':zache:' auto-compile no.
+
+  --check   list compiled files that are missing, outdated, damaged or
+            from another zsh version
+  --clean   delete the compiled files
+
+Returns 0 on success, 1 if --check found a problem, 2 on failure, 3 on bad
+usage.
+More: $_zache_ref#compile"
+        ;;
+    (brew)
+        print -r -- "Usage: zache brew shellenv
+
+Caches the output of \`brew shellenv\` and stores it in REPLY. It looks for
+Homebrew in /opt/homebrew (Apple silicon), /usr/local (Intel Mac) and
+/home/linuxbrew/.linuxbrew (Linux). If it isn't installed, REPLY is empty.
+Use it instead of eval \"\$(brew shellenv)\":
+
+  zache brew shellenv && eval \"\$REPLY\"
+
+brew runs again when PATH changes or after \`brew update\`. The keys are
+brew:shellenv:N, where N depends on the length of PATH, so shells with
+different PATHs have separate entries.
+
+Returns 0 on success, 2 if brew failed, 3 on bad usage.
+More: $_zache_ref#brew-shellenv"
+        ;;
+    (bundle)
+        print -r -- "Usage: zache bundle [--manual] NAME|/path/to/NAME.zache
+       zache bundle update [NAME...]
+
+Loads a list of completions from a file. Each line is a completion command
+without \`zache\`, and can use the command, file, variable and keep-failure
+options. Comments start with #. When an input of a line changes, only that
+line runs again:
+
+  zache bundle comp
+
+The file is \${XDG_CONFIG_HOME:-~/.config}/zache/bundles/NAME.zache or
+\${ZDOTDIR:-~}/.zache/NAME.zache. NAME can contain a-z, digits,
+underscores, dots and hyphens, and can't start with a dot or hyphen.
+
+  --manual   don't check the tools on each start. Run 'zache bundle update
+             [NAME...]' after upgrading them. Editing the file or
+             installing a missing tool also triggers a check
+
+Returns 0 on success, 2 if the file is missing or has a bad line, 3 on bad
+usage.
+More: $_zache_ref#bundle"
+        ;;
+    (init)
+        print -r -- "Usage: zache init
+
+Checks whether zache can be used (the store is safe and ZACHE_DISABLE is
+not set) and adds the completion directory to the front of fpath. It sets ZACHE_COMPLETION_DIR and ZACHE_COMPDUMP, the
+dump file to pass to compinit. zache deletes that file when a completion
+changes. You can choose another one with zstyle ':zache:' compdump.
+
+zache.plugin.zsh runs this when it loads.
+
+Returns 0 on success, 3 on bad usage.
+More: $_zache_ref#init"
+        ;;
+    (help|-h|--help|--version)
+        print -r -- "Usage: zache help [COMMAND]
+       zache --version
+
+Lists the commands, or shows how to use COMMAND. You can also use -h or
+--help, before or after a command. --version prints the versions of zache
+and zsh.
+
+Returns 0 on success, 3 on bad usage.
+More: $_zache_ref#help-and---version"
+        ;;
+    (*)
+        local _zache_q
+        _zache_quote $2
+        _zache_usage help "$_zache_q: $_zache_nocmd"
+        return 3
+        ;;
+esac

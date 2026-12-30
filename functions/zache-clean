@@ -1,0 +1,349 @@
+# zache clean run|call|completion [--] PATTERN...
+# zache clean run|call|completion --all
+# zache clean --all | --others
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+local _zache_task= _zache_f _zache_p _zache_prefix _zache_why
+local -a _zache_files _zache_patterns _zache_names _zache_owners \
+    _zache_found _zache_found_names _zache_unmatched \
+    _zache_ends _zache_others _zache_skipped
+local -i _zache_failed=0 _zache_i _zache_every=0 _zache_rest=0 _zache_removed=0
+
+_zache_clean_args() {
+    # `--` lets a pattern start with `-`.
+    case ${_zache_short[${1-}]:-${1-}} in
+        (run|call|completion)
+            _zache_task=${_zache_short[$1]:-$1}
+            shift
+            case ${1-} in
+                (--) shift ;;
+                (--all)
+                    if (( $# != 1 )); then
+                        _zache_usage clean "$_zache_task --all takes nothing else"
+                        return 3
+                    fi
+                    _zache_every=1
+                    shift
+                    ;;
+                (-?*) _zache_usage clean "unknown option: ${(q+)1}"; return 3 ;;
+                (*)
+                    _zache_ends=(${(M)@:#-?*})
+                    if [[ ${_zache_ends[1]-} == -- ]]; then
+                        _zache_usage clean '-- comes before the patterns'
+                        return 3
+                    elif (( $#_zache_ends )); then
+                        _zache_usage clean "options come before the patterns: ${(q+)_zache_ends[1]}"
+                        return 3
+                    fi
+                    ;;
+            esac
+            ;;
+        (--all|--others)
+            if (( $# != 1 )); then
+                _zache_usage clean "$1 takes nothing else"
+                return 3
+            fi
+            _zache_task=${1#--}
+            shift
+            ;;
+        (--|'') ;;
+        (-?*)
+            _zache_usage clean "unknown option: ${(q+)1}"
+            return 3
+            ;;
+        (*)
+            _zache_usage clean "unknown subcommand: ${(q+)1}"
+            return 3
+            ;;
+    esac
+    _zache_patterns=("$@")
+    if [[ -z $_zache_task ]]; then
+        _zache_usage clean 'needs what to remove: --all for everything; zache help clean shows the rest'
+        return 3
+    fi
+    if [[ $_zache_task == (run|call|completion) && $#_zache_patterns -eq 0 &&
+          _zache_every -eq 0 ]]; then
+        _zache_usage clean "$_zache_task needs patterns or --all"
+        return 3
+    fi
+    return 0
+}
+
+# Fills three parallel lists: files, their names to report, and owners.
+_zache_clean_list() {
+    case $_zache_task in
+        (run|call|completion)
+            _zache_prefix=${_zache_task/#completion/comp}
+            if ! _zache_cli_judge $_zache_prefix list; then
+                print -ru2 -- "zache: clean: $_zache_why"
+                return 2
+            fi
+            (( _zache_every )) && [[ $_zache_prefix == run ]] && _zache_rest=1
+            _zache_match $_zache_prefix "${_zache_patterns[@]}" || return
+            _zache_files=("${_zache_found[@]}")
+            _zache_names=("${_zache_found_names[@]}")
+            _zache_owners=(${_zache_found/*/$_zache_prefix})
+            for _zache_p in "${_zache_unmatched[@]}"; do
+                print -r -- "matched nothing: $_zache_task ${(q+)_zache_p}"
+                [[ $_zache_prefix == comp ]] && _zache_parses "$_zache_p" &&
+                    _zache_comp_hint "$_zache_p"
+            done
+            ;;
+        (all)
+            for _zache_p in run call completion; do
+                _zache_prefix=${_zache_p/#completion/comp}
+                if ! _zache_cli_judge $_zache_prefix list; then
+                    print -ru2 -- "zache: clean: $_zache_why"
+                    _zache_failed=1
+                    continue
+                fi
+                [[ $_zache_prefix == run ]] && _zache_rest=1
+                _zache_match $_zache_prefix
+                _zache_files+=("${_zache_found[@]}")
+                _zache_names+=("${_zache_found_names[@]}")
+                _zache_owners+=(${_zache_found/*/$_zache_prefix})
+            done
+            ;;
+        (others)
+            _zache_cli_partitions
+            if (( ! $#_zache_found )); then
+                _zache_i=$(( $#_zache_skipped + $#_zache_others ))
+                if (( _zache_i )); then
+                    print -r -- "removed nothing: no other partition zache can remove; zache status lists $_zache_i to remove by hand"
+                else
+                    print -r -- 'removed nothing: no other partition zache can remove'
+                fi
+            fi
+            for _zache_f in $_zache_found; do
+                _zache_files+=($_zache_f)
+                _zache_names+=("partition ${(q+)_zache_f:t}")
+                _zache_owners+=(store)
+            done
+            ;;
+    esac
+    return 0
+}
+
+_zache_clean_each() {
+    local -A _zache_gone
+    for (( _zache_i = 1; _zache_i <= $#_zache_files; _zache_i++ )); do
+        if case $_zache_owners[_zache_i] in
+               # The record first, so it never names a missing file.
+               (run)
+                   _zache_clean_record $_zache_files[_zache_i] $_zache_names[_zache_i] &&
+                       _zache_gone[${_zache_files[_zache_i]:t}]=$_zache_names[_zache_i]
+                   ;;
+               (*)
+                   if [[ $_zache_files[_zache_i] == $_zache_part/comp/+* ]]; then
+                       _zache_at_remove $_zache_files[_zache_i] $_zache_names[_zache_i]
+                   else
+                       _zache_clean_record $_zache_files[_zache_i] $_zache_names[_zache_i]
+                   fi
+                   ;;
+           esac; then
+            _zache_removed+=1
+        else
+            _zache_failed=1
+            # A run record left still names its kept files.
+            [[ $_zache_owners[_zache_i] == run ]] && _zache_rest=0
+        fi
+    done
+    (( ! $#_zache_gone )) || _zache_run_kept_remove || _zache_failed=1 _zache_rest=0
+}
+
+_zache_clean_remove() {
+    # compinit lists only `_` names.
+    if [[ -n ${(M)_zache_files:#$_zache_part/comp/_*} ]]; then
+        _zache_comp_change _zache_clean_each
+    else
+        _zache_clean_each
+    fi
+    # Only once every run record is gone.
+    if (( _zache_rest )); then
+        _zache_run_clean_rest || _zache_failed=1
+    fi
+    [[ $_zache_task != all ]] || _zache_bundle_clean || _zache_failed=1
+    if (( ! _zache_removed && ! _zache_failed )); then
+        case $_zache_task in
+            (all) print -r -- 'removed nothing: no record or completion' ;;
+            (run|call|completion)
+                (( ! _zache_every )) ||
+                    print -r -- "removed nothing: no $_zache_task entry"
+                ;;
+        esac
+    fi
+    (( _zache_failed )) && return 2
+    return 0
+}
+
+_zache_bundle_clean() {
+    local -a _zache_bundle_files=($_zache_part/bundle/+*(N))
+    if ! _zache_cli_judge bundle list; then
+        print -ru2 -- "zache: clean: $_zache_why"
+        return 1
+    fi
+    builtin zf_rm -f -- $_zache_part/bundle/(+|update)*(N) 2>/dev/null
+    if [[ -n $_zache_part/bundle/(+|update)*(#qN) ]]; then
+        print -ru2 -- "zache: clean: cannot remove the bundles' records in ${(q+)${:-$_zache_part/bundle}}"
+        return 1
+    fi
+    (( $#_zache_bundle_files )) || return 0
+    print -r -- "removed bundle records: $#_zache_bundle_files"
+    _zache_removed+=1
+}
+
+# 0 when PATTERN parses. By `eval`: elsewhere a bad pattern stops the caller's
+# whole script.
+_zache_parses() {
+    local _zache_p=$1
+    eval '[[ x == ${~_zache_p} ]] || :' 2>/dev/null
+}
+
+# OWNER's entries that a word takes (all, given none), into
+# `_zache_found` and `_zache_found_names`; words that took none into
+# `_zache_unmatched`. Each word is, in this order:
+#   a name as status shows it, taken literally
+#   a completion's --at path, its directory resolved as --at does
+#   a zsh pattern
+_zache_match() {
+    local _zache_p _zache_t _zache_at_path _zache_at_rec _zache_owner=$1
+    local -A _zache_removal=(run run call call comp completion
+        failed 'completion failure' at 'completion --at')
+    local _zache_d
+    local -a _zache_fs _zache_ns _zache_ts _zache_ls _zache_rs
+    local -a _zache_taken
+    local -i _zache_j _zache_hit _zache_every=$(( $# == 1 ))
+    _zache_entries -r $1
+    shift
+    _zache_unmatched=()
+    # Tried on every entry, so a word that takes only what another took is not
+    # reported as matching nothing.
+    for _zache_p; do
+        _zache_hit=0
+        for (( _zache_j = 1; _zache_j <= $#_zache_ts; _zache_j++ )); do
+            [[ -n $_zache_p && $_zache_ts[_zache_j] == "$_zache_p" ]] || continue
+            _zache_taken[_zache_j]=1 _zache_hit=1
+        done
+        # A `/` inside a group leaves the last part unbalanced: only a pattern.
+        if (( ! _zache_hit )) && [[ $_zache_owner == comp ]] &&
+           [[ $_zache_p != */ ]] && _zache_cli_parses completion --at "${_zache_p:h}/_" -- x &&
+           _zache_parses "${_zache_p:t}"; then
+            # By the path in its state, or a record not valid by its name.
+            _zache_t=${(b)${_zache_at_path:h}}/${_zache_p:t}
+            _zache_cli_parses completion --at "$_zache_p" -- x || _zache_at_rec=
+            for (( _zache_j = 1; _zache_j <= $#_zache_ts; _zache_j++ )); do
+                [[ $_zache_ts[_zache_j] == ${~_zache_t} ||
+                   ${_zache_ns[_zache_j]#.} == "$_zache_at_rec" ]] || continue
+                _zache_taken[_zache_j]=1 _zache_hit=1
+            done
+        fi
+        if (( ! _zache_hit )) && _zache_parses "$_zache_p"; then
+            for (( _zache_j = 1; _zache_j <= $#_zache_ts; _zache_j++ )); do
+                [[ $_zache_ts[_zache_j] == ${~_zache_p} ]] || continue
+                _zache_taken[_zache_j]=1 _zache_hit=1
+            done
+        fi
+        (( _zache_hit )) || _zache_unmatched+=("$_zache_p")
+    done
+    _zache_found=() _zache_found_names=()
+    for (( _zache_j = 1; _zache_j <= $#_zache_ns; _zache_j++ )); do
+        (( _zache_every || ${_zache_taken[_zache_j]:-0} )) || continue
+        _zache_found+=($_zache_fs[_zache_j])
+        _zache_d=${_zache_fs[_zache_j]:h:t}
+        [[ $_zache_ns[_zache_j] != .* ]] || _zache_d=failed
+        [[ $_zache_d != comp || $_zache_ns[_zache_j] != +* ]] || _zache_d=at
+        _zache_found_names+=("$_zache_removal[$_zache_d] $_zache_ls[_zache_j]")
+    done
+    return 0
+}
+
+# Judged by the entry being gone.
+_zache_clean_record() {
+    if builtin zf_rm -rf -- $1 2>/dev/null && [[ ! -e $1 && ! -L $1 ]]; then
+        print -r -- "removed $2"
+        return 0
+    fi
+    print -ru2 -- "zache: clean: cannot remove $2: ${(q+)1}"
+    return 1
+}
+
+# The file at a --at's path if it is still the one zache wrote, as one changed
+# since is the user's; then its record, which alone names the file.
+_zache_at_remove() {
+    local _zache_p= _zache_at_file $_zache_fields_rec $_zache_fields_item \
+        $_zache_fields_now
+    local -a $_zache_lists_item $_zache_lists_now
+    if _zache_rec_read comp ${1:t} 2>/dev/null &&
+       _zache_line_items $_zache_rec_state; then
+        _zache_state_now recorded completion
+        _zache_cli_at_file
+        case $_zache_at_file in
+            (same) _zache_p=${_zache_item_at:A} ;;
+            # Its record stays, to remove both by once it can be reached.
+            (hidden)
+                print -ru2 -- "zache: clean: cannot remove $2: a directory above it cannot be entered"
+                return 1
+                ;;
+        esac
+    fi
+    if [[ -n $_zache_p ]]; then
+        if ! _zache_comp_change _zache_file_rm $_zache_p || [[ -e $_zache_p ]]; then
+            print -ru2 -- "zache: clean: cannot remove the file zache wrote: ${(q+)_zache_p}"
+            return 1
+        fi
+        print -r -- "removed the file zache wrote: ${(q+)_zache_p}"
+    fi
+    _zache_clean_record $1 $2
+}
+
+# The kept files, KEY@…, of the records in `_zache_gone`, listed once for all.
+_zache_run_kept_remove() {
+    local _zache_f
+    local -a _zache_src_files
+    local -A _zache_left
+    for _zache_f in $_zache_part/run_src/*@*(N); do
+        (( ! ${+_zache_gone[${${_zache_f:t}%%@*}]} )) || _zache_src_files+=($_zache_f)
+    done
+    (( $#_zache_src_files )) || return 0
+    builtin zf_rm -f -- $_zache_src_files 2>/dev/null
+    for _zache_f in $^_zache_src_files(N); do
+        _zache_left[${${_zache_f:t}%%@*}]=1
+    done
+    for _zache_f in ${(ko)_zache_left}; do
+        print -ru2 -- "zache: clean: cannot remove the kept files of $_zache_gone[$_zache_f]: ${(q+)${:-$_zache_part/run_src}}"
+    done
+    (( ! $#_zache_left ))
+}
+
+# Kept files no record names.
+_zache_run_clean_rest() {
+    local -a _zache_src_files=($_zache_part/run_src/*(N)) _zache_outs
+    (( $#_zache_src_files )) || return 0
+    _zache_cli_kept_outs $_zache_src_files
+    builtin zf_rm -f -- $_zache_src_files 2>/dev/null
+    _zache_src_files=($_zache_part/run_src/*(N))
+    if (( $#_zache_src_files )); then
+        print -ru2 -- "zache: clean: cannot remove the kept files in ${(q+)${:-$_zache_part/run_src}}"
+        return 1
+    fi
+    print -r -- "removed kept files no record names: $#_zache_outs"
+    _zache_removed+=1
+}
+
+# These helpers are clean's alone.
+{
+_zache_clean_args "$@" || return
+_zache_cli_load || return
+zmodload -F zsh/files b:zf_rm 2>/dev/null || {
+    print -ru2 -- 'zache: clean: cannot load zf_rm (zsh/files)'
+    return 2
+}
+_zache_clean_list || return
+_zache_clean_remove
+} always {
+    unfunction _zache_clean_args _zache_clean_list _zache_clean_remove \
+        _zache_clean_each \
+        _zache_parses _zache_match _zache_clean_record _zache_run_kept_remove \
+        _zache_run_clean_rest _zache_at_remove _zache_bundle_clean
+}

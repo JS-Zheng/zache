@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-24 -24 728 156" width="728" height="156" role="img" aria-label="Time to the first prompt. plain eval: 234 ms, zache: 42 ms, by hand: 39 ms" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<rect x="-24" y="-24" width="728" height="156" rx="12" fill="#0b0e14"/>
+<text x="0" y="16" fill="#f2f5fa" font-size="17" font-weight="600">Time to the first prompt</text>
+<text x="90" y="49" fill="#8b97ab" font-size="14" text-anchor="end">plain eval</text>
+<path d="M100 34h487.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-487.4z" fill="#5b667a"/>
+<text x="599.4" y="49" fill="#f2f5fa" font-size="14" >234 ms</text>
+<text x="90" y="75" fill="#f2f5fa" font-size="14" text-anchor="end" font-weight="600">zache</text>
+<path d="M100 60h84.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-84.2z" fill="#3ddc97"/>
+<text x="196.2" y="75" fill="#f2f5fa" font-size="14"  font-weight="600">42 ms</text>
+<text x="248.2" y="75" fill="#8b97ab" font-size="13" >checks each tool's file</text>
+<text x="90" y="101" fill="#8b97ab" font-size="14" text-anchor="end">by hand</text>
+<path d="M100 86h77.9a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-77.9z" fill="#5b667a"/>
+<text x="189.9" y="101" fill="#f2f5fa" font-size="14" >39 ms</text>
+<text x="241.9" y="101" fill="#8b97ab" font-size="13" >checks one date per tool</text>
+<path d="M100 30V110" stroke="#232b3a"/>
+</svg>

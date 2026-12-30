@@ -1,0 +1,18 @@
+# Only the tests need these. `none` keeps them out of a plugin manager's clone;
+# `make test-deps` fetches them.
+[submodule "tests/deps/bats-core"]
+	path = tests/deps/bats-core
+	url = https://github.com/bats-core/bats-core.git
+	update = none
+[submodule "tests/deps/bats-support"]
+	path = tests/deps/bats-support
+	url = https://github.com/bats-core/bats-support.git
+	update = none
+[submodule "tests/deps/bats-assert"]
+	path = tests/deps/bats-assert
+	url = https://github.com/bats-core/bats-assert.git
+	update = none
+[submodule "tests/deps/ez-compinit"]
+	path = tests/deps/ez-compinit
+	url = https://github.com/mattmc3/ez-compinit.git
+	update = none

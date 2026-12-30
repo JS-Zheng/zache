@@ -1,0 +1,22 @@
+#!/bin/sh
+#
+# Prints the zsh under test as an absolute path: $ZSH_TEST_BIN, else the first
+# zsh on PATH. 2 when it is no executable file.
+z=${ZSH_TEST_BIN:-zsh}
+case $z in
+    (/*) p=$z ;;
+    (*/*) p=$(pwd)/$z ;;
+    (*)
+        # A builtin's name comes back bare.
+        p=$(command -v "$z" 2>/dev/null) || p=
+        case $p in
+            (/*) ;;
+            (*) p= ;;
+        esac
+        ;;
+esac
+if [ -z "$p" ] || [ -d "$p" ] || [ ! -x "$p" ]; then
+    printf '%s\n' "tests/lib/zsh_test_bin: no executable zsh: $z" >&2
+    exit 2
+fi
+printf '%s\n' "$p"

@@ -1,0 +1,173 @@
+#!/usr/bin/env zsh
+#
+# tests/bench/start [-n RUNS] [-z ZSH] [-p PLUGIN]... [-k]
+#
+# What zache costs a start, in ms, over RUNS fresh shells: minimum, first
+# quartile, median, third quartile; from source, then compiled. Workloads:
+#   load    the plugin alone
+#   small   26 hits, as a config makes them
+#   large   runs of 24 KB and 4 KB, and completions of 50 KB, to show a cost
+#           that grows with size
+#   source  three runs as `run --source`
+#   eval    the same three as plain runs
+# Several -p compare those checkouts, their starts alternating. A timed start
+# in which any producer ran is an error. -k keeps the scratch directory. Take
+# absolute numbers from a quiet host only.
+emulate -L zsh -o err_return -o no_unset
+
+local -i runs=21 keep=0
+local root=${${(%):-%x}:A:h:h:h} zsh_bin opt
+local -a plugins=()
+while getopts 'n:z:p:k' opt; do
+    case $opt in
+        (n)
+            runs=$OPTARG
+            if (( runs < 1 || runs % 2 == 0 )); then
+                print -ru2 -- 'tests/bench/start: -n takes an odd count, so the median is one start'
+                return 2
+            fi
+            ;;
+        (z) export ZSH_TEST_BIN=$OPTARG ;;
+        (p) plugins+=(${OPTARG:A}) ;;
+        (k) keep=1 ;;
+        (*) print -ru2 -- 'usage: tests/bench/start [-n RUNS] [-z ZSH] [-p PLUGIN]... [-k]'; return 2 ;;
+    esac
+done
+zsh_bin=$($root/tests/lib/zsh_test_bin) || return 2
+(( $#plugins )) || plugins=($root)
+
+local dir=$(mktemp -d "${TMPDIR:-/tmp}/zache-bench.XXXXXX")
+dir=${dir:P}
+if (( keep )); then
+    print -r -- "kept: $dir"
+else
+    trap "command rm -rf -- ${(q)dir}" EXIT
+fi
+# zsh runs no EXIT trap on a signal left at its default.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# A failing call is logged too: with its command missing it runs nothing.
+local f
+local -a small=() large=()
+for f in {a..p}; do small+=("zache completion _c$f -- c$f comp c$f"); done
+for f in 1 2 3; do small+=("zache run r$f -- r$f run && eval \"\$REPLY\""); done
+for f in 1 2 3; do small+=("zache which r$f"); done
+for f in a b c d; do small+=("zache call -v v$f -v can$f --cmd r1 --file \$HOME/f$f k$f -- probe$f"); done
+small=("${(@)small/%/ || print -r -- failed >> \$HOME/runs}")
+for f in a b c d; do
+    small[1,0]=("probe$f() { print -r -- probe >> \$HOME/runs; typeset -g v$f=1.2; typeset -gA can$f=(a 1 b 0) }")
+done
+large=("zache run big -- r1 big 24000 && eval \"\$REPLY\""
+       "zache run mid -- r2 big 4000 && eval \"\$REPLY\"")
+for f in a b c d; do large+=("zache completion _l$f -- c$f bigcomp c$f 50000"); done
+large=("${(@)large/%/ || print -r -- failed >> \$HOME/runs}")
+local -a sourced=("zache run --source sbig -- r1 big 24000 && source \"\$REPLY\""
+       "zache run --source smid -- r2 big 4000 && source \"\$REPLY\""
+       "zache run --source s3 -- r3 run && source \"\$REPLY\"")
+sourced=("${(@)sourced/%/ || print -r -- failed >> \$HOME/runs}")
+local -a evaled=("zache run ebig -- r1 big 24000 && eval \"\$REPLY\""
+       "zache run emid -- r2 big 4000 && eval \"\$REPLY\""
+       "zache run e3 -- r3 run && eval \"\$REPLY\"")
+evaled=("${(@)evaled/%/ || print -r -- failed >> \$HOME/runs}")
+
+# Per plugin i: z$i its copy, home$i its HOME, <workload>.$i its ZDOTDIRs,
+# home$i/t.<workload> its times.
+local -i i
+local home
+for (( i = 1; i <= $#plugins; i++ )); do
+    home=$dir/home$i
+    mkdir -p $dir/z$i $home/.cache $home/p{1..7}
+    chmod 700 $home/.cache
+    cp -R $plugins[i]/zache.plugin.zsh $plugins[i]/lib $plugins[i]/functions $dir/z$i/
+    # A checkout's own .zwc would be read in the text's place.
+    command rm -f -- $dir/z$i/lib/*.zwc(N) $dir/z$i/functions/*.zwc(N)
+    print -r -- '#!/bin/sh
+echo "$*" >> "$HOME/runs"
+lines() { awk -v n="$1" "BEGIN { while (n > 0) { print \"# 0123456789012345678901234567890123456789012345678901234567890123456789\"; n -= 73 } }"; }
+case $1 in
+    comp) printf "#compdef %s\n_arguments --a --b\n" "$2" ;;
+    bigcomp) printf "#compdef %s\n_arguments --a --b\n" "$2"; lines "$3" ;;
+    big) lines "$2" ;;
+    *) echo "x=1" ;;
+esac' > $home/p6/t
+    chmod +x $home/p6/t
+    for f in c{a..p} r{1..3}; do cp $home/p6/t $home/p6/$f; done
+    for f in a b c d; do print x > $home/f$f; done
+done
+
+# zsh/parameter is loaded first, as compinit has by then in a real start.
+mkstart() {
+    mkdir -p $dir/$1.$2
+    print -r -- "zmodload zsh/datetime zsh/parameter
+typeset -F _b0=\$EPOCHREALTIME
+source $dir/z$2/zache.plugin.zsh
+typeset -F _b1=\$EPOCHREALTIME
+$3
+typeset -F _b2=\$EPOCHREALTIME
+print -r -- \$(( (_b1-_b0)*1000 )) \$(( (_b2-_b1)*1000 )) >> \$HOME/t.$1" \
+        > $dir/$1.$2/.zshenv
+}
+for (( i = 1; i <= $#plugins; i++ )); do
+    mkstart load $i ''
+    mkstart small $i "${(F)small}"
+    mkstart large $i "${(F)large}"
+    mkstart source $i "${(F)sourced}"
+    mkstart eval $i "${(F)evaled}"
+done
+
+start() {  # start NAME I: one start of plugin I
+    local h=$dir/home$2
+    env -i HOME=$h PATH=$h/p1:$h/p2:$h/p3:$h/p4:$h/p5:$h/p6:$h/p7:/usr/bin:/bin \
+        ZDOTDIR=$dir/$1.$2 $zsh_bin -d -c :
+}
+stats() {
+    local -i q=$(( ($# + 3) / 4 )) m=$(( ($# + 1) / 2 ))
+    local -i r=$(( $# + 1 - q ))
+    printf '%6.2f %6.2f %6.2f %6.2f' $1 $@[q] $@[m] $@[r]
+}
+timed() {  # timed NAME LABEL: RUNS rounds, each plugin in turn
+    local -a load calls
+    for (( i = 1; i <= $#plugins; i++ )); do
+        : > $dir/home$i/t.$1
+        : > $dir/home$i/runs
+    done
+    repeat $runs; do
+        for (( i = 1; i <= $#plugins; i++ )); do start $1 $i; done
+    done
+    for (( i = 1; i <= $#plugins; i++ )); do
+        if [[ -s $dir/home$i/runs ]]; then
+            print -ru2 -- "$plugins[i]: a timed start missed: $(<$dir/home$i/runs)"
+            return 1
+        fi
+        # Not by the (n) flag, which puts 2.8 before 2.18.
+        load=(${(f)"$(cut -d' ' -f1 $dir/home$i/t.$1 | LC_ALL=C sort -n)"})
+        calls=(${(f)"$(cut -d' ' -f2 $dir/home$i/t.$1 | LC_ALL=C sort -n)"})
+        printf '%-18s %d  load %s   calls %s\n' $2 $i "$(stats $load)" "$(stats $calls)"
+    done
+}
+
+print -r -- "$($zsh_bin --version) on $(uname -sm), $runs starts each"
+print -r -- "in ms: min q1 median q3"
+for (( i = 1; i <= $#plugins; i++ )); do
+    print -r -- "$i: $plugins[i]"
+    start small $i 2>&1
+    start large $i 2>&1
+    start source $i 2>&1
+    start eval $i 2>&1
+done
+timed load source
+timed small 'source (26)'
+timed large 'source (large)'
+timed source 'source (--source)'
+timed eval 'source (eval)'
+for (( i = 1; i <= $#plugins; i++ )); do
+    env -i HOME=$dir/home$i PATH=/usr/bin:/bin $zsh_bin -fc '
+        source $1/zache.plugin.zsh; zache compile >/dev/null' zsh $dir/z$i
+done
+timed load .zwc
+timed small '.zwc (26)'
+timed large '.zwc (large)'
+timed source '.zwc (--source)'
+timed eval '.zwc (eval)'
+uptime

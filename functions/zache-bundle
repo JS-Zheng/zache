@@ -1,0 +1,441 @@
+# zache-bundle FUNCTION ARGS...
+#
+# A bundle: a file of completion lines, held as one record. A line runs, as the
+# call it is, when a thing it watches is not as the record has it, or when it
+# watches nothing. `_zache_bundle_watch` alone says what a line watches.
+# Also loaded off, so it must parse on zsh 5.0, and its prologues name
+# what -L sets, as 5.0 lets -o undo it.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases -o local_options -o local_traps
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# _zache_bundle_load [--manual] NAME|PATH
+#
+# `_zache_lines` holds the lines' words, `_zache_again` the numbers of those to
+# run, and `_zache_watch` what the others watch, four elements each: its kind, its
+# name, its state and the line's number. The kinds are a request's, or `o`, a
+# file in comp/, whose state is its change time.
+_zache_bundle_load() {
+    emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases -o local_options -o local_traps
+    trap - ZERR
+    local _zache_mode=auto _zache_def _zache_def_time _zache_name _zache_of _zache_x \
+        _zache_rec_state= _zache_rec_body= _zache_comp_time=
+    local -a _zache_lines _zache_again _zache_watch _zache_nums
+    # The request `_zache_observe` states: inputs, no words.
+    local _zache_cmd=bundle _zache_obs_line= _zache_obs_tool=
+    local -a _zache_req_in _zache_req_words
+    if [[ ${1-} == --manual ]]; then
+        _zache_mode=manual
+        shift
+    fi
+    _zache_bundle_find "$@" || return
+    if [[ -z ${_zache_part-} ]]; then
+        local _zache_key
+        local -a _zache_in
+        local -i _zache_i
+        _zache_bundle_read || return
+        for (( _zache_i = 1; _zache_i <= $#_zache_lines; _zache_i++ )); do
+            _zache_in=()
+            _zache_bundle_request "${(@Q)${(z)_zache_lines[_zache_i]}}" 2>/dev/null
+            _zache_bundle_call || :
+        done
+        return 0
+    fi
+    # Before every time read below, for `_zache_bundle_past`.
+    local _zache_began="${(%):-%D{%s\}}"
+    builtin zstat -A _zache_nums +inode -- $_zache_def:h || return 2
+    _zache_name=+$_zache_nums[1].${${_zache_def:t}%.zache}
+    builtin zstat -A _zache_nums -F '%s.%N' -- $_zache_def || return 2
+    _zache_def_time=$_zache_nums[11]
+    # HOME, as a leading ~ in the file means it.
+    _zache_of="$_zache_mode $_zache_nums[2] $_zache_nums[8] $_zache_nums[10] $_zache_def_time $HOME"
+    if [[ $_zache_mode == manual ]]; then
+        # An update replaces one of these, so a record of before it, also one a
+        # start under way writes later, is of another state.
+        for _zache_x in update update.${${_zache_def:t}%.zache}; do
+            builtin zstat -A _zache_nums -F '%s.%N' -- $_zache_part/bundle/$_zache_x 2>/dev/null ||
+                _zache_nums=()
+            _zache_of+=" ${_zache_nums[2]--}:${_zache_nums[11]-}"
+        done
+        # A file made, replaced or removed there moves the directory's time: one
+        # zstat a start, not one a line. An edit in place, which auto sees, does
+        # not.
+        builtin zstat -A _zache_nums -F '%s.%N' +ctime -- $_zache_part/comp 2>/dev/null ||
+            _zache_nums=()
+        _zache_comp_time=${_zache_nums[1]-}
+    fi
+    ! _zache_bundle_judge || return 0
+    (( $#_zache_lines )) || _zache_bundle_read || return
+    _zache_bundle_run
+    _zache_bundle_write
+    return 0
+}
+
+# 0 when all is as the record has it. Else fills the lists from it, and none
+# when there is no record of this file.
+#
+# The record's state is what each start compares, its body the rest, which a
+# hit of a manual bundle does not read. Both are fields separated by NULs, a list
+# joined by newlines, which no word of a line holds. The lines' numbers are the
+# inputs', then the files'.
+_zache_bundle_judge() {
+    local _zache_rec_buf _zache_rec_type _zache_rec_body_at _zache_kind _zache_x
+    local -a _zache_f _zache_files _zache_times _zache_owners _zache_was _zache_now _zache_obs_items
+    local -i _zache_i=0 _zache_same=1
+    _zache_rec_read bundle $_zache_name || return 1
+    _zache_f=("${(@ps:\0:)_zache_rec_state}")
+    [[ $#_zache_f -eq 5 && $_zache_f[1] == "$_zache_of" ]] || return 1
+    _zache_req_in=(${(f)_zache_f[4]})
+    _zache_observe
+    [[ $_zache_comp_time == "$_zache_f[2]" && -z $_zache_f[3] &&
+       $_zache_obs_line == "$_zache_f[5]" ]] || _zache_same=0
+    # Most starts of a manual bundle end here, and of an auto one below.
+    [[ -z $_zache_comp_time ]] || (( ! _zache_same )) || return 0
+    _zache_rec_body=${_zache_rec_buf:$_zache_rec_body_at}
+    _zache_was=("${(@ps:\0:)_zache_rec_body}")
+    _zache_files=(${(f)_zache_was[1]})
+    if [[ -n $_zache_comp_time && $_zache_comp_time == "$_zache_f[2]" ]]; then
+        _zache_times=(${(f)_zache_was[2]})
+    else
+        # Of those that are there; it sets nothing when none is.
+        builtin zstat -A _zache_times -F '%s.%N' +ctime -- \
+            $_zache_part/comp/${^_zache_files} 2>/dev/null
+    fi
+    [[ ${(F)_zache_times} != "$_zache_was[2]" ]] || (( ! _zache_same )) || return 0
+    _zache_owners=(${(f)_zache_was[3]})
+    # A subscript is arithmetic, which would run a command damage put here.
+    _zache_now=($_zache_owners ${(f)_zache_f[3]})
+    (( ! ${#${(@)_zache_now:#<1->}} )) || return 1
+    _zache_again=(${(f)_zache_f[3]})
+    _zache_lines=("${(@f)_zache_was[4]}")
+    if (( $#_zache_times != $#_zache_files )); then
+        # Which is gone?
+        _zache_times=()
+        for _zache_x in $_zache_files; do
+            builtin zstat -A _zache_nums -F '%s.%N' +ctime -- \
+                $_zache_part/comp/$_zache_x 2>/dev/null || _zache_nums=(-)
+            _zache_times+=($_zache_nums)
+        done
+    fi
+    # Each thing watched, as it is and as it was.
+    _zache_observe_items "$_zache_obs_line"
+    _zache_now=("${_zache_obs_items[@]}" $_zache_times)
+    _zache_observe_items "$_zache_f[5]"
+    _zache_was=("${_zache_obs_items[@]}" ${(f)_zache_was[2]})
+    for _zache_x in $_zache_files; do
+        _zache_req_in+=(o "$_zache_x")
+    done
+    for (( _zache_i = 1; _zache_i <= $#_zache_owners; _zache_i++ )); do
+        [[ $_zache_now[_zache_i] == "$_zache_was[_zache_i]" ]] ||
+            _zache_again+=($_zache_owners[_zache_i])
+    done
+    _zache_i=0
+    for _zache_kind _zache_x in "${_zache_req_in[@]}"; do
+        _zache_i+=1
+        (( ${_zache_again[(Ie)$_zache_owners[_zache_i]]} )) ||
+            _zache_watch+=($_zache_kind "$_zache_x" "$_zache_was[_zache_i]" $_zache_owners[_zache_i])
+    done
+    return 1
+}
+
+# Runs the lines of `_zache_again`, in the file's order, and leaves there those
+# that watch nothing. Each line's state is taken before its call: what changes
+# from then on is another state.
+_zache_bundle_run() {
+    local _zache_key
+    local -a _zache_in _zache_todo
+    local -i _zache_i _zache_r
+    _zache_todo=(${(nou)_zache_again})
+    _zache_again=()
+    for _zache_i in $_zache_todo; do
+        _zache_in=()
+        _zache_bundle_request "${(@Q)${(z)_zache_lines[_zache_i]}}" 2>/dev/null
+        _zache_req_in=("${_zache_in[@]}")
+        _zache_observe
+        builtin zstat -A _zache_nums -F '%s.%N' +ctime -- \
+            $_zache_part/comp/$_zache_key 2>/dev/null || _zache_nums=()
+        _zache_r=0
+        _zache_bundle_call || _zache_r=$?
+        _zache_bundle_watch || _zache_again+=($_zache_i)
+    done
+}
+
+# Calls line `_zache_i`, whose inputs are in `_zache_in`. Without any, the call
+# would refuse a value: told here instead, with the line's place, 3.
+_zache_bundle_call() {
+    local _zache_l _zache_q _zache_why
+    local -a _zache_w _zache_texts
+    local -i _zache_n=0 _zache_found=0
+    # Apart, as 5.0's `local` takes no list.
+    _zache_w=("${(@Q)${(z)_zache_lines[_zache_i]}}")
+    if (( $#_zache_in )); then
+        zache completion "${_zache_w[@]}"
+        return
+    fi
+    _zache_bundle_why "${_zache_w[@]}"
+    # The record holds no line's number; the lists skip those without a word.
+    _zache_bundle_texts
+    for _zache_l in "${_zache_texts[@]}"; do
+        _zache_n+=1
+        _zache_w=(${(Z+C+)_zache_l})
+        (( ! $#_zache_w )) || _zache_found+=1
+        (( _zache_found < _zache_i )) || break
+    done
+    _zache_quote $_zache_def
+    print -ru2 -- "zache: bundle: $_zache_q:$_zache_n: $_zache_why"
+    return 3
+}
+
+# Why the call refuses the words: its last line, in the caller's `_zache_why`.
+_zache_bundle_why() {
+    _zache_why=$(_zache_bundle_request "$@" 2>&1)
+    _zache_why=${${_zache_why##*$'\n'}#zache: completion: }
+}
+
+# What the line just called watches from now on, by its status: every input it
+# declares, or in a manual bundle the commands of them that are not found; and
+# the file it made. 1 when nothing, so that it runs at the next start too: it
+# failed; or what it saw is newer than what it would watch, its tool having left
+# since, or its file, whose time is the one before the call, made just now.
+_zache_bundle_watch() {
+    local _zache_kind _zache_x
+    local -a _zache_obs_items
+    _zache_observe_items "$_zache_obs_line"
+    case $_zache_r in
+        (0) _zache_bundle_past $_zache_nums || return 1 ;;
+        # The tool is a line's first input.
+        (1) [[ $_zache_obs_items[1] == *' -' ]] || return 1 ;;
+        (*) return 1 ;;
+    esac
+    for _zache_kind _zache_x in "${_zache_in[@]}"; do
+        [[ $_zache_mode == manual && $_zache_kind$_zache_obs_items[1] != cc*' -' ]] ||
+            _zache_watch+=($_zache_kind "$_zache_x" "$_zache_obs_items[1]" $_zache_i)
+        shift _zache_obs_items
+    done
+    (( _zache_r )) || _zache_watch+=(o $_zache_key $_zache_nums[1] $_zache_i)
+}
+
+# 0 when the change time given is before the second this load began in: a file
+# system's clock may tick once a second, or a few ms, so what changed in that
+# second may have changed again unseen since it was read.
+_zache_bundle_past() {
+    (( $# )) && (( ${1%.*} < _zache_began ))
+}
+
+# Keeps the lists, unless the record holds just that.
+_zache_bundle_write() {
+    local _zache_data _zache_kind _zache_x _zache_state _zache_owner
+    local -a _zache_items _zache_in _zache_files _zache_times _zache_owners _zache_made
+    # With no line held, a record would spare nothing.
+    [[ $HOME != *$'\n'* ]] && (( $#_zache_watch )) || return 0
+    _zache_bundle_past $_zache_def_time || return 0
+    _zache_bundle_past $_zache_comp_time || _zache_comp_time=
+    for _zache_kind _zache_x _zache_state _zache_owner in "${_zache_watch[@]}"; do
+        if [[ $_zache_kind == o ]]; then
+            _zache_files+=("$_zache_x") _zache_times+=($_zache_state) _zache_made+=($_zache_owner)
+        else
+            _zache_in+=($_zache_kind "$_zache_x") _zache_owners+=($_zache_owner)
+            _zache_items+=("$_zache_state")
+        fi
+    done
+    _zache_owners+=($_zache_made)
+    _zache_observe_line "${_zache_items[@]}"
+    _zache_in=("$_zache_of" "$_zache_comp_time" "${(F)_zache_again}" "${(F)_zache_in}" "$_zache_obs_line")
+    _zache_state=${(pj:\0:)_zache_in}
+    _zache_in=("${(F)_zache_files}" "${(F)_zache_times}" "${(F)_zache_owners}" "${(F)_zache_lines}")
+    _zache_data=${(pj:\0:)_zache_in}
+    [[ $_zache_rec_state != "$_zache_state" || $_zache_rec_body != "$_zache_data" ]] || return 0
+    _zache_rec_write bundle $_zache_name b "$_zache_state" "$_zache_mode ${(q+)_zache_def}" \
+        "$_zache_data" || :
+}
+
+# The bundle's file, in `_zache_def`. It names what a start runs, so no other
+# user may write it.
+_zache_bundle_find() {
+    local _zache_xdg _zache_q
+    local -a _zache_ok
+    if [[ ${1-} == -?* ]]; then
+        _zache_quote $1
+        print -ru2 -- "zache: bundle: unknown option: $_zache_q"
+        return 3
+    fi
+    if (( $# != 1 )) || [[ $1 != /* &&
+          ( $1 != [a-z0-9_]* || $1 == *[^a-z0-9_.-]* ) ]]; then
+        print -ru2 -- 'zache: bundle: takes [--manual] NAME, or an absolute path'
+        return 3
+    fi
+    _zache_def=$1
+    if [[ $1 != /* ]]; then
+        # Relative, it is ignored, as XDG_CACHE_HOME is.
+        _zache_xdg=${${(M)${XDG_CONFIG_HOME-}:#/*}:-$HOME/.config}/zache/bundles/$1.zache
+        _zache_def=$_zache_xdg
+        [[ -f $_zache_def ]] || _zache_def=${ZDOTDIR:-$HOME}/.zache/$1.zache
+    fi
+    _zache_quote $_zache_def
+    if [[ ! -f $_zache_def ]]; then
+        if [[ $1 == /* ]]; then
+            print -ru2 -- "zache: bundle: no bundle file: $_zache_q"
+        else
+            _zache_def=$_zache_q
+            _zache_quote $_zache_xdg
+            print -ru2 -- "zache: bundle: no bundle $1: looked for $_zache_q and $_zache_def"
+        fi
+        return 2
+    fi
+    _zache_ok=($_zache_def(N-.f:o-w:u$EUID) $_zache_def(N-.f:o-w:u0))
+    if (( ! $#_zache_ok )); then
+        print -ru2 -- "zache: bundle: another user owns or may write $_zache_q: it names what a start runs"
+        return 2
+    fi
+}
+
+# The text of the file's lines, in the caller's `_zache_texts`, whether they end
+# in LF or CRLF.
+_zache_bundle_texts() {
+    _zache_texts=("${(@f)$(<$_zache_def)}")
+    _zache_texts=("${(@)_zache_texts%$'\r'}")
+}
+
+# The file's lines, all to run, in the lists. A leading ~ is HOME; a word
+# zsh would expand or run is refused, as a bundle runs no code. 2, told, at the
+# first line that is none.
+_zache_bundle_read() {
+    local _zache_l _zache_q _zache_where _zache_why= _zache_plain_part
+    local -a _zache_raw _zache_w _zache_texts
+    local -A _zache_seen
+    local -i _zache_n=0 _zache_i
+    _zache_quote $_zache_def
+    _zache_where="zache: bundle: $_zache_q"
+    if [[ ! -r $_zache_def ]]; then
+        print -ru2 -- "$_zache_where: cannot be read"
+        return 2
+    fi
+    # A plain character, '…', "…" with nothing expanded, or \c.
+    _zache_plain_part='([^][\\"$`;&|<>(){}*?^#'\'']|'\''[^'\'']#'\''|"([^\\"$`]|\\?)#"|\\?)'
+    _zache_bundle_texts
+    for _zache_l in "${_zache_texts[@]}"; do
+        _zache_n+=1
+        # Unquoted, so a line of only a comment gives no word.
+        _zache_raw=(${(Z+C+)_zache_l})
+        (( $#_zache_raw )) || continue
+        _zache_w=("${(@Q)_zache_raw}")
+        for (( _zache_i = 1; _zache_i <= $#_zache_raw; _zache_i++ )); do
+            if [[ $_zache_raw[_zache_i] == (=|'~'[^/])* ||
+                  $_zache_raw[_zache_i] != ${~_zache_plain_part}## ]]; then
+                _zache_quote $_zache_raw[_zache_i]
+                _zache_why="a bundle runs no code: write the value, quoted, not $_zache_q"
+                break
+            fi
+            [[ $_zache_raw[_zache_i] != ('~'|'~/'*) ]] ||
+                _zache_w[_zache_i]=$HOME${_zache_w[_zache_i]#\~}
+        done
+        if [[ -n $_zache_why ]] || ! _zache_bundle_line "${_zache_w[@]}"; then
+            print -ru2 -- "$_zache_where:$_zache_n: $_zache_why"
+            return 2
+        fi
+        _zache_lines+=("${(j: :)${(@qq)_zache_w[2,-1]}}")
+        _zache_again+=($#_zache_lines)
+    done
+}
+
+# 1 when words, the call's own, are no line, with the reason in `_zache_why`. One
+# the call refuses for a value is one: it runs, and is told, at every start.
+_zache_bundle_line() {
+    local _zache_key=
+    local -a _zache_in
+    if [[ $1 != completion ]]; then
+        _zache_quote $1
+        _zache_why="a bundle holds completion lines: $_zache_q"
+        return 1
+    fi
+    shift
+    if ! _zache_bundle_request "$@" 2>/dev/null; then
+        # Again, for its reason, in a bundle's words.
+        _zache_bundle_why "$@"
+        case $_zache_why in
+            ('unknown option: '*)
+                _zache_why="not an option a bundle's line takes: ${_zache_why#*: }"
+                ;;
+            # Its reason would ask for -o, which no line takes either.
+            ('-v '*) _zache_why="not an option a bundle's line takes: -v" ;;
+            (takes*|'options come'*) _zache_why='takes [_name] -- COMMAND [ARGS...]' ;;
+        esac
+        return 1
+    fi
+    if [[ -n ${_zache_seen[$_zache_key]-} ]]; then
+        # Each would replace the other's file at every start.
+        _zache_why="line ${_zache_seen[$_zache_key]} makes $_zache_key too"
+        return 1
+    fi
+    _zache_seen[$_zache_key]=$_zache_n
+}
+
+# The parse of a line's words: its name in the caller's `_zache_key`, its inputs
+# in `_zache_in`, none when a value is refused. 3, told, for words of no form a
+# bundle takes.
+_zache_bundle_request() {
+    local _zache_cmd=completion _zache_x \
+        _zache_req_key= _zache_req_name= _zache_req_var= _zache_req_form= \
+        _zache_req_dest= _zache_req_at= _zache_req_at_path= _zache_req_force= \
+        _zache_req_keep=
+    local -a _zache_req_in _zache_req_words _zache_req_vars
+    local -i _zache_r=0
+    _zache_request "$@" >/dev/null || _zache_r=$?
+    if (( ! $#_zache_req_words )); then
+        (( ! _zache_r )) || return $_zache_r
+        # It asked for help.
+        _zache_usage completion "unknown option: ${${(M)@:#(-h|--help)}[1]}"
+        return
+    fi
+    _zache_x=${_zache_req_dest:+-o}${_zache_req_at:+--at}${_zache_req_force:+--force}
+    [[ -z $_zache_x ]] ||
+        _zache_usage completion "unknown option: $_zache_x" || return
+    [[ $_zache_req_key == _* ]] || _zache_usage completion 'takes _' || return
+    _zache_key=$_zache_req_key
+    (( _zache_r )) || _zache_in=("${_zache_req_in[@]}")
+    return 0
+}
+
+# _zache_bundle_update [NAME...]
+#
+# Makes the manual records of the bundles named, or of all, of another state, so
+# the next start judges every line.
+_zache_bundle_update() {
+    emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+    trap - ZERR
+    local _zache_n _zache_why
+    local -a _zache_bundle_files _zache_bundle_names _zache_bundle_modes \
+        _zache_marks _zache_known _zache_none
+    local -i _zache_i
+    for _zache_n in "$@"; do
+        [[ $_zache_n != (|-*|*/*) ]] && continue
+        _zache_usage bundle "update takes bundle names: ${(q+)_zache_n}"
+        return
+    done
+    _zache_cli_load || return
+    if ! _zache_cli_judge bundle list; then
+        print -ru2 -- "zache: bundle: $_zache_why"
+        return 2
+    fi
+    # Also one with no record: a start may be about to write it.
+    (( $# )) && _zache_marks=(update.${^@}) || _zache_marks=(update)
+    for _zache_n in $_zache_marks; do
+        _zache_store_publish bundle $_zache_n '' || return 2
+    done
+    _zache_bundle_records
+    for (( _zache_i = 1; _zache_i <= $#_zache_bundle_names; _zache_i++ )); do
+        _zache_n=$_zache_bundle_names[_zache_i]
+        [[ $_zache_bundle_modes[_zache_i] == manual ]] || continue
+        (( $# && ! ${@[(Ie)$_zache_n]} )) || _zache_known+=("$_zache_n")
+    done
+    _zache_known=(${(u)_zache_known})
+    _zache_none=(${@:|_zache_known})
+    (( ! $#_zache_known )) ||
+        print -r -- "zache: bundle: ${(j:, :)_zache_known}: each line judged again at the next start"
+    if (( $#_zache_none || ! $#_zache_known )); then
+        print -r -- "zache: bundle: no record of a manual bundle${_zache_none:+: ${(j:, :)_zache_none}} (one not loaded twice yet has none)"
+    fi
+    return 0
+}
+
+"$@"

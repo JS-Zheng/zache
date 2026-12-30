@@ -1,0 +1,63 @@
+name: Bug report
+description: Something isn't working as expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: zache --version
+      description: The first line of the output of `zache --version`.
+    validations:
+      required: true
+  - type: input
+    id: zsh
+    attributes:
+      label: zsh version
+      description: The second line of the same output.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: >-
+        Name and version. If your home directory isn't on a local disk, please
+        add the file system.
+    validations:
+      required: true
+  - type: input
+    id: loader
+    attributes:
+      label: How zache is loaded
+      description: Plain `source`, or the name of your plugin manager.
+    validations:
+      required: true
+  - type: textarea
+    id: line
+    attributes:
+      label: Config
+      description: The zache line in your config that causes the problem.
+      render: zsh
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Please include any messages zache printed at startup.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: zache explain and zache status
+      description: >-
+        What `zache explain run KEY` (or `completion _name`, `call KEY`) and
+        `zache status` print.
+      render: text

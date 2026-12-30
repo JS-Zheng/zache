@@ -1,0 +1,192 @@
+# Writes a file outside the store: a user's own (-o, --at), and one that
+# delivers an output no store takes. Loaded at the first of these, on and off,
+# so it runs on zsh 5.0 too; its functions run under their caller's prologue.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases -o local_options -o local_traps
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# ======================================================================
+# part: miss
+# ======================================================================
+
+# -o: the producer's output, or a call's script, to a file of the user's.
+_zache_unstored() {
+    if [[ $_zache_cmd == call ]]; then
+        # zache-call needs what zache needs on.
+        if [[ $ZSH_VERSION != (5.<8->*|<6->.*) ]]; then
+            print -ru2 -- "zache: call: -o: off: $_zache_off"
+            return 2
+        fi
+        _zache_call_dest=$_zache_req_dest
+        _zache_call_words=("${_zache_req_words[@]}")
+        _zache_call_vars=("${_zache_req_vars[@]}")
+        return 0
+    fi
+    local _zache_cause
+    local -i _zache_pst
+    _zache_put $_zache_cmd $_zache_req_dest "${_zache_req_words[@]}"
+    case $? in
+        (0) ;;
+        (1)
+            _zache_from zache-failure _zache_fail_tell 0 $_zache_pst
+            return 2
+            ;;
+        (*) return 2 ;;
+    esac
+    eval "$_zache_req_var=\$_zache_req_dest"
+    return 0
+}
+
+# ======================================================================
+# part: files
+# ======================================================================
+
+# Writes PATH as `WORDS > tmp && mv tmp PATH` would, also through a symlink at
+# PATH. The new file is made first, so a place that takes no file runs nothing.
+# 1 when WORDS fail, their status in `_zache_pst`; 2, told, when the file cannot
+# be written.
+_zache_put() {
+    local _zache_made _zache_why _zache_put_path
+    _zache_put_new $1 $2 || return
+    # As `_zache_exec`, but in this shell: a subshell would lose the signals the
+    # user ignores, which `tool > f` keeps.
+    _zache_pst=1
+    {
+        ARGV0=$3 command $_zache_obs_tool "${@[4,-1]}" </dev/null >| $_zache_made
+        _zache_pst=$?
+    } always {
+        # On an interrupt too, which sets no status.
+        (( ! _zache_pst )) || _zache_file_rm $_zache_made
+    }
+    (( ! _zache_pst )) || return 1
+    _zache_put_place $1 $2
+}
+
+# The same for DATA.
+_zache_put_data() {
+    local _zache_made _zache_why _zache_put_path
+    _zache_put_new "$@" && _zache_put_place $1 $2
+}
+
+# The new file beside PATH, holding DATA when given, in the caller's
+# `_zache_made`; where its rename goes in `_zache_put_path`. 2, told by COMMAND.
+_zache_put_new() {
+    local _zache_to
+    local -i _zache_links=0
+    # Chosen at run time: zsh 5.0 parses `:P` but cannot expand it.
+    if [[ $ZSH_VERSION == (5.<3->*|<6->*) ]]; then
+        _zache_put_path=${2:P}
+    else
+        _zache_put_path=${2:A}
+    fi
+    # `:P` and `:A` leave a link that names no file, by the zsh, and the rename
+    # would replace it.
+    while [[ -L $_zache_put_path && ! -e $_zache_put_path ]] && (( _zache_links++ < 40 )); do
+        _zache_to=$(command readlink $_zache_put_path) || break
+        [[ $_zache_to == /* ]] || _zache_to=${_zache_put_path:h}/$_zache_to
+        _zache_put_path=$_zache_to
+    done
+    _zache_file_new ${_zache_put_path:h}/.${_zache_put_path:t}.zache.$$. "${@[3,-1]}" &&
+        return 0
+    _zache_put_why $?
+    print -ru2 -- "zache: $1: cannot write $2: $_zache_why"
+    return 2
+}
+
+_zache_put_place() {
+    _zache_file_place $_zache_put_path && return 0
+    _zache_put_why 1
+    print -ru2 -- "zache: $1: cannot write $2: $_zache_why"
+    return 2
+}
+
+# Cuts the system's line in `_zache_why` down to its reason; the reason of
+# `_zache_file_new`'s STATUS 2.
+_zache_put_why() {
+    if (( $1 == 2 )); then
+        _zache_why='written short (a full disk or a file size limit)'
+        return
+    fi
+    _zache_why=${${${_zache_why%%$'\n'*}%": $_zache_made"}##*: }
+    _zache_why=${_zache_why:-the file cannot be made}
+}
+
+# _zache_give run|completion TEXT
+#
+# Delivers TEXT by a file in the first place that takes it: a completion's by its
+# name, in a directory every shell of the user's shares, which goes on fpath; a
+# run's, its path in the caller's `_zache_src_file`, by a name of its own, as two
+# calls in one shell may be read later.
+_zache_give() {
+    local _zache_where _zache_d _zache_told= _zache_made _zache_why
+    local _zache_host=${${HOST-}//[^A-Za-z0-9_-]/_}
+    _zache_host=${_zache_host[1,64]}
+    # A relative XDG_CACHE_HOME is ignored, as on.
+    local _zache_cache=${${(M)XDG_CACHE_HOME:#/*}:-$HOME/.cache}
+    for _zache_where in cache home tmp; do
+        _zache_give_dir $1 $_zache_where || continue
+        if [[ $1 == completion ]]; then
+            # Most starts write what is there: a read spares two forks.
+            [[ -f $_zache_d/$_zache_req_key &&
+               "$(<$_zache_d/$_zache_req_key)" == "${2%$'\n'}" ]] ||
+                _zache_told=$(_zache_put_data completion $_zache_d/$_zache_req_key "$2" 2>&1) ||
+                continue
+            # Once: moved again, it would pass what the config has put in front
+            # since.
+            (( ${fpath[(Ie)$_zache_d]} )) || fpath=($_zache_d $fpath)
+            return 0
+        fi
+        _zache_file_new $_zache_d/$_zache_host.$$. "$2" && {
+            _zache_src_file=$_zache_made
+            return 0
+        }
+        _zache_put_why $?
+        _zache_told="zache: run: cannot write $_zache_made: $_zache_why"
+    done
+    print -ru2 -- "${_zache_told:-zache: off: no directory of yours for a file: cannot make zache-off in $_zache_cache, nor use ${TMPDIR:-/tmp}}"
+    return 2
+}
+
+# The user's own directory for a KIND's files at WHERE, made if missing, in the
+# caller's `_zache_d`: zache-off in the `cache` home; in the `home` the system
+# knows, as a root shell may keep the user's HOME; in `tmp`, TMPDIR. 1 when
+# there is none. The first is the caller's `_zache_cache`.
+#
+# A completion is read as late as its first Tab, so never from a place another
+# user may write, who could remake the directory once a cleaner of old files
+# has removed it; a run's file is read at once, so it may be there. Two levels,
+# as compaudit also judges the parent.
+_zache_give_dir() {
+    local _zache_base _zache_sub=run _zache_x
+    local -a _zache_own _zache_old
+    case $2 in
+        (cache) _zache_base=$_zache_cache ;;
+        (home) _zache_base=${~:-~$USERNAME}/.cache ;;
+        (tmp) _zache_base=${TMPDIR:-/tmp} ;;
+    esac
+    [[ $_zache_base == /* ]] || return 1
+    # Made only in this user's own directory, as the store's parent is.
+    [[ -e $_zache_base || ! -O ${_zache_base:h} ]] ||
+        command mkdir -m 700 -- $_zache_base 2>/dev/null
+    _zache_d=${_zache_base%/}/zache-off
+    _zache_own=($_zache_base(N-/U^W))
+    if (( ! $#_zache_own )); then
+        [[ $1$2 == runtmp ]] || return 1
+        _zache_d+=-$EUID
+    fi
+    [[ $1 == run ]] || _zache_sub=comp
+    for _zache_x in $_zache_d $_zache_d/$_zache_sub; do
+        [[ -d $_zache_x ]] || command mkdir -m 700 -- $_zache_x 2>/dev/null
+        # A directory and no link, this user's, closed to all others' writes.
+        _zache_own=($_zache_x(N/U^IW))
+        [[ -n $_zache_own && -w $_zache_x ]] || return 1
+    done
+    _zache_d+=/$_zache_sub
+    [[ $1 == run ]] || return 0
+    # The files of this host's shells that are gone.
+    for _zache_x in $_zache_d/$_zache_host.<->.<->(N); do
+        builtin kill -0 ${${${_zache_x:t}%.*}##*.} 2>/dev/null || _zache_old+=($_zache_x)
+    done
+    (( ! $#_zache_old )) || command rm -f -- $_zache_old
+    return 0
+}

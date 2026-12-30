@@ -1,0 +1,83 @@
+#!/usr/bin/env zsh
+#
+# tests/bench/whole ZSH_BENCH [BIN]
+#
+# zsh-bench (a clone of romkatv/zsh-bench) on whole login starts with the
+# real tools in BIN (/opt/homebrew/bin):
+#   base   compinit only
+#   plain  brew, fzf and zoxide by eval, two completions written beforehand
+#   zache  the same through zache, compiled
+# and, where BIN has pyenv and kubectl too, those with them added as their
+# documentation says, `pyenv init -` and `source <(kubectl completion zsh)`:
+#   slow-plain, slow-zache
+# zsh-bench sets a random HOST for each run, so its first start is a miss and
+# the minimum it reports a hit. Take numbers from an idle host only.
+emulate -L zsh -o err_return -o no_unset -o extended_glob
+local zb=${1:?usage: tests/bench/whole ZSH_BENCH [BIN]} b=${2:-/opt/homebrew/bin}
+local root=${0:A:h:h:h} t v D zsh_bin
+[[ -n ${ZSH_TEST_BIN-} ]] || local -x ZSH_TEST_BIN=$(path=(/usr/bin /bin); whence -p zsh)
+zsh_bin=$($root/tests/lib/zsh_test_bin) || return 2
+[[ -x $zb/zsh-bench ]] || { print -ru2 -- "not a zsh-bench clone: $zb"; return 2 }
+for t in brew fzf zoxide rg uv; do
+    [[ -x $b/$t ]] || { print -ru2 -- "missing: $b/$t"; return 2 }
+done
+D=$(mktemp -d "${TMPDIR:-/tmp}/zache-whole.XXXXXX") && [[ -d $D ]] || return 2
+
+local -a configs=(base plain zache)
+[[ -x $b/pyenv && -x $b/kubectl ]] && configs+=(slow-plain slow-zache)
+
+whole() {
+    mkdir -p $D/zache $D/zbin
+    ln -s $zsh_bin $D/zbin/zsh
+    cp -R $root/lib $root/functions $root/zache.plugin.zsh $D/zache/
+    command rm -f -- $D/zache/{lib,functions}/*.zwc(N)
+    env -i HOME=$D PATH=/usr/bin:/bin $zsh_bin -fc "source $D/zache/zache.plugin.zsh && zache compile >/dev/null"
+    for v in $configs; do
+        mkdir -p $D/h-$v/.cache && chmod 700 $D/h-$v/.cache
+    done
+    print -r -- 'autoload -Uz compinit && compinit -d ~/.zcompdump' > $D/h-base/.zshrc
+    mkdir -p $D/h-plain/.zfunc
+    $b/rg --generate complete-zsh > $D/h-plain/.zfunc/_rg
+    $b/uv generate-shell-completion zsh > $D/h-plain/.zfunc/_uv
+    print -r -- "eval \"\$($b/brew shellenv)\"
+eval \"\$(fzf --zsh)\"
+eval \"\$(zoxide init zsh)\"
+fpath=(~/.zfunc \$fpath)
+autoload -Uz compinit && compinit -d ~/.zcompdump" > $D/h-plain/.zshrc
+    print -r -- "source $D/zache/zache.plugin.zsh
+zache brew shellenv && eval \"\$REPLY\"
+zache run fzf:zsh -- fzf --zsh && eval \"\$REPLY\"
+zache run zoxide:init -- zoxide init zsh && eval \"\$REPLY\"
+zache completion _rg -- rg --generate complete-zsh
+zache completion _uv -- uv generate-shell-completion zsh
+autoload -Uz compinit && compinit -d \"\$ZACHE_COMPDUMP\"" > $D/h-zache/.zshrc
+    if (( $configs[(Ie)slow-plain] )); then
+        command cp -R $D/h-plain/.zfunc $D/h-slow-plain/
+        print -r -- "$(<$D/h-plain/.zshrc)
+eval \"\$(pyenv init -)\"
+source <(kubectl completion zsh)" > $D/h-slow-plain/.zshrc
+        # The completion's line goes above compinit, the last line.
+        print -r -- "${"$(<$D/h-zache/.zshrc)"%autoload -Uz compinit*}zache completion _kubectl -- kubectl completion zsh
+autoload -Uz compinit && compinit -d \"\$ZACHE_COMPDUMP\"
+zache run --var PYENV_ROOT --file \${PYENV_ROOT:-\$HOME/.pyenv}/libexec/pyenv-init pyenv:init -- pyenv init - && eval \"\$REPLY\"" > $D/h-slow-zache/.zshrc
+    fi
+    for v in $configs; do
+        repeat 2 env -i HOME=$D/h-$v ZDOTDIR=$D/h-$v PATH=$D/zbin:/usr/bin:/bin TERM=xterm-256color \
+            $zsh_bin -lic exit >/dev/null 2>&1 || :
+    done
+    # As zsh-bench finds it on the configs' PATH.
+    print -r -- "zsh $(env -i PATH=$D/zbin:/usr/bin:/bin $zsh_bin -fc 'print -r -- "${commands[zsh]:A} $ZSH_VERSION"'); $($b/fzf --version), $($b/zoxide --version), ${${(f)"$($b/rg --version)"}[1]}, $($b/uv --version), $($b/brew --version 2>/dev/null | head -1)"
+    for v in $configs; do
+        print -r -- "=== $v"
+        command -v top >/dev/null && [[ $OSTYPE == darwin* ]] && top -l 2 -n 0 | grep 'CPU usage' | tail -1
+        # SHELL: util-linux's script runs what zsh-bench gives it by that.
+        env -i HOME=$D/h-$v ZDOTDIR=$D/h-$v PATH=$D/zbin:/usr/bin:/bin TERM=xterm-256color SHELL=$zsh_bin \
+            $zsh_bin -f $zb/zsh-bench --iters 32 --git no | grep -E '_ms='
+    done
+}
+
+# zsh runs no EXIT trap on a signal left at its default.
+trap 'command rm -rf -- "$D"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+whole

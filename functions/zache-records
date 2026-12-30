@@ -1,0 +1,390 @@
+# Helpers two or more tools share, run under their caller's prologue.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# What a reader sets for its caller, who declares them so: `local $_zache_fields_…`,
+# `local -a $_zache_lists_…`. A call's own path (`zache`, zache-bundle) spells the names
+# it needs, as it loads no tool.
+#   rec    `_zache_rec_read`: a record's parts
+#   item   `_zache_line_items`: its state line's
+#   now    `_zache_state_now`: the same as they are now
+typeset -ga +x _zache_fields_rec _zache_fields_item _zache_fields_now
+typeset -ga +x _zache_lists_item _zache_lists_now
+_zache_fields_rec=(_zache_rec_{buf,type,state,body_at,body,code,script})
+_zache_fields_item=(_zache_item_{id,at})
+_zache_lists_item=(_zache_words _zache_item_{vars,kinds,names,values,stats})
+_zache_fields_now=(_zache_now _zache_now_{id,code})
+_zache_lists_now=(_zache_now_{names,values,stats})
+
+# An entry's one name, matched by clean and explain, in `_zache_entry_name`,
+# and its label in `_zache_label`. READ is 1 when its state line was parsed: a
+# --at's record is then named by its path, and a hashed name shows its command.
+_zache_entry_label() {
+    _zache_entry_name=${1#.}
+    if (( $2 )); then
+        if [[ -n $_zache_item_at ]]; then
+            _zache_entry_name=$_zache_item_at
+        elif [[ $_zache_entry_name == +* ]]; then
+            _zache_label="$_zache_entry_name  -- ${(j: :)${(@q+)_zache_words}}"
+            return 0
+        fi
+    fi
+    _zache_label=${(q+)_zache_entry_name}
+}
+
+# Words a reader's STATUS on a listed FILE, in `_zache_why`; 1 means unreadable
+# here, not absent. Returns 1 for a directory, which no publish can replace.
+_zache_cli_verdict() {
+    if [[ -d $1 ]]; then
+        _zache_why='not a file (zache clean removes it)'
+        return 1
+    elif (( $2 == 1 )); then
+        _zache_why=unreadable
+    else
+        _zache_why='not valid'
+    fi
+    return 0
+}
+
+# An output and its `.zwc` count as one.
+_zache_cli_kept_outs() {
+    _zache_outs=(${(u)@%.zwc})
+}
+
+# The file at a --at's path against the record just parsed, in
+# `_zache_at_file`: same, changed, gone, hidden when a directory above it cannot
+# be entered, or none when the record holds no path. clean removes only a `same`.
+_zache_cli_at_file() {
+    local _zache_d
+    if [[ $_zache_item_kinds[-1] != a ]]; then
+        _zache_at_file=none
+    elif [[ $_zache_now_values[-1] == - ]]; then
+        _zache_at_file=gone
+        # Behind one that cannot be entered, nothing seems to be there.
+        _zache_d=${_zache_now_names[-1]:h}
+        while [[ $_zache_d != / && ! -d $_zache_d ]]; do
+            _zache_d=${_zache_d:h}
+        done
+        [[ -x $_zache_d ]] || _zache_at_file=hidden
+    elif [[ $_zache_now_stats[-1] != "$_zache_item_stats[-1]" ]]; then
+        _zache_at_file=changed
+    else
+        _zache_at_file=same
+    fi
+}
+
+# The kinds of input stated by a name and a file's stats alone, and what each is
+# called.
+typeset -gA +x _zache_kind_nouns=(f file)
+
+# Parses a state line, as `_zache_observe` writes it; 1 when this zache did not.
+#   _zache_item_id      format, host, architecture and zsh version
+#   _zache_words        the producer's or function's words
+#   _zache_item_vars    a call's -v names
+#   _zache_item_at      --at's path
+# and for each input, in parallel:
+#   _zache_item_kinds   its letter
+#   _zache_item_names
+#   _zache_item_values  a command's path, a function's length, a --var's text;
+#                       `-` when absent
+#   _zache_item_stats
+_zache_line_items() {
+    local _zache_i
+    local -a _zache_w _zache_items=("${(@ps:\t:)1}")
+    _zache_words=() _zache_item_vars=() \
+        _zache_item_kinds=() _zache_item_names=() _zache_item_values=() \
+        _zache_item_stats=() _zache_item_at= _zache_item_id=
+    [[ $_zache_items[1] == @* ]] && (( $#_zache_items > 1 )) || return 1
+    _zache_item_id=$_zache_items[1]
+    _zache_words=("${(@Q)${(z)_zache_items[2]}}")
+    for _zache_i in "${(@)_zache_items[3,-1]}"; do
+        _zache_w=("${(@Q)${(z)_zache_i}}")
+        (( $#_zache_w > 2 )) || [[ $_zache_w[1] == v ]] || return 1
+        case $_zache_w[1] in
+            (v) _zache_item_vars=("${(@)_zache_w[2,-1]}"); continue ;;
+            (c)
+                _zache_item_values+=("$_zache_w[3]")
+                _zache_item_stats+=("${(j: :)_zache_w[4,-1]}")
+                ;;
+            (F)
+                _zache_item_values+=("$_zache_w[3]")
+                _zache_item_stats+=('')
+                ;;
+            # Quoted still, for `_zache_var_text`.
+            (V)
+                _zache_item_values+=("${_zache_i#V * }")
+                _zache_item_stats+=('')
+                ;;
+            (*)
+                [[ $_zache_w[1] == a || -n ${_zache_kind_nouns[$_zache_w[1]]-} ]] ||
+                    return 1
+                _zache_item_values+=("${(M)_zache_w[3]:#-}")
+                _zache_item_stats+=("${${(j: :)_zache_w[3,-1]}:#-}")
+                [[ $_zache_w[1] != a ]] || _zache_item_at=$_zache_w[2]
+                ;;
+        esac
+        _zache_item_kinds+=($_zache_w[1])
+        _zache_item_names+=("$_zache_w[2]")
+    done
+}
+
+# Words a --var's stated value for the terminal, in `_zache_vtext`, by who read
+# it: a producer (the environment's text) or call's function.
+_zache_var_text() {
+    local -a _zache_w=("${(@Q)${(z)1}}")
+    local _zache_k=$_zache_w[1] _zache_v
+    if [[ $2 != call ]]; then
+        if [[ $_zache_k == (l|u|)'='* ]]; then
+            _zache_vtext="${(q+)_zache_k#*=} in the environment"
+            # The environment holds it converted.
+            [[ $_zache_k != l* ]] || _zache_vtext+=', in lower case'
+            [[ $_zache_k != u* ]] || _zache_vtext+=', in upper case'
+        else
+            _zache_vtext='not in the environment'
+        fi
+        return 0
+    fi
+    if [[ $1 == - ]]; then
+        _zache_vtext=unset
+        return 0
+    fi
+    if [[ $_zache_w[2] == unset ]]; then
+        _zache_vtext="unset (declared ${(q+)_zache_w[1]})"
+        return 0
+    fi
+    case $_zache_w[1] in
+        (association*)
+            _zache_vtext=
+            for _zache_k _zache_v in "${(@)_zache_w[3,-1]}"; do
+                _zache_vtext+=" [${(q+)_zache_k}]=${(q+)_zache_v}"
+            done
+            _zache_vtext="(${_zache_vtext# })"
+            ;;
+        (array*) _zache_vtext="(${(j: :)${(@q+)_zache_w[3,-1]}})" ;;
+        (*)
+            _zache_vtext=${(q+)_zache_w[3]}
+            # Under -l or -u the value is not stated: the text as assigned is.
+            if [[ $_zache_w[1] == *-(lower|upper)(-*|) ]]; then
+                _zache_vtext=${(q+)_zache_w[2]#+}
+                _zache_w[2]=-
+            fi
+            # A float's value at full precision.
+            (( $#_zache_w < 4 )) || _zache_vtext+=", exactly ${(q+)_zache_w[4]}"
+            ;;
+    esac
+    _zache_vtext+=" (${(q+)_zache_w[1]})"
+    [[ $_zache_w[2] == - ]] ||
+        _zache_vtext+=", assigned as ${(q+)_zache_w[2]#+}"
+}
+
+# The state line the record just parsed would have now, in `_zache_now`, by the
+# same function a hit uses, its items in `_zache_now_*`. LOOKUP `look` finds the
+# commands in this shell; `recorded` asks only for the recorded paths, as status
+# cannot speak for the start's PATH: only the items' stats then compare.
+_zache_state_now() {
+    local _zache_cmd=$2 _zache_obs_line= _zache_obs_code= \
+        _zache_obs_tool= _zache_p
+    local -a _zache_req_in _zache_req_words=("${_zache_words[@]}") \
+        _zache_req_vars=("${_zache_item_vars[@]}")
+    local -i _zache_j _zache_rc=0
+    for (( _zache_j = 1; _zache_j <= $#_zache_item_kinds; _zache_j++ )); do
+        _zache_p=$_zache_item_names[_zache_j]
+        if [[ $_zache_item_kinds[_zache_j] == a ]]; then
+            _zache_p=${3:-$_zache_p}
+        elif [[ $1 == recorded && $_zache_item_kinds[_zache_j] == c ]]; then
+            # A directory is no command.
+            _zache_p=${_zache_item_values[_zache_j]/#%-//}
+        fi
+        _zache_req_in+=($_zache_item_kinds[_zache_j] "$_zache_p")
+    done
+    # The rest is worth a line though its producer is gone.
+    _zache_observe || { _zache_rc=1; _zache_cmd=bundle; _zache_observe }
+    _zache_now=$_zache_obs_line _zache_now_code=$_zache_obs_code
+    () {
+        local $_zache_fields_item
+        local -a $_zache_lists_item
+        _zache_line_items $_zache_now
+        _zache_now_id=$_zache_item_id
+        _zache_now_names=("${_zache_item_names[@]}")
+        _zache_now_values=("${_zache_item_values[@]}")
+        _zache_now_stats=("${_zache_item_stats[@]}")
+    }
+    return $_zache_rc
+}
+
+# 0 when WORDS after COMMAND are a call the parse takes: the tools ask it for the
+# rule of a key, a _name or a --at's path. `_zache_at_path` and `_zache_at_rec`
+# are then the caller's --at, resolved, and its record's name.
+_zache_cli_parses() {
+    local _zache_cmd=$1 _zache_req_key= _zache_req_name= _zache_req_var= \
+        _zache_req_form= _zache_req_dest= _zache_req_at= _zache_req_at_path= \
+        _zache_req_force= _zache_req_keep=
+    local -a _zache_req_in _zache_req_words _zache_req_vars
+    shift
+    _zache_request "$@" 2>/dev/null || return 1
+    _zache_at_path=$_zache_req_at_path _zache_at_rec=$_zache_req_name
+}
+
+_zache_cli_dir_why() {
+    _zache_dir_why "the store's $2 directory is not a directory" $1/$2
+}
+
+# 1, with the reason in `_zache_why`, when a directory of OWNER is refused;
+# with `list` also when it cannot be read, which would look empty.
+_zache_cli_judge() {
+    local _zache_d
+    for _zache_d in ${(P)${:-_zache_$1_dirs}}; do
+        if ! _zache_store_dir "$_zache_part" $_zache_d; then
+            _zache_cli_dir_why $_zache_part $_zache_d
+            return 1
+        fi
+        if [[ ${2-} == list && -e $_zache_part/$_zache_d &&
+              ! ( -r $_zache_part/$_zache_d && -x $_zache_part/$_zache_d ) ]]; then
+            _zache_why="the store's $_zache_d directory cannot be read: ${(q+)${:-$_zache_part/$_zache_d}}"
+            return 1
+        fi
+    done
+}
+
+# The call's own words a record's header holds, in the caller's `_zache_w`.
+_zache_rec_words() {
+    _zache_w=("${(@Q)${(z)_zache_rec_buf[36+$#_zache_rec_state,_zache_rec_body_at-1]}}")
+}
+
+# The bundles' records, in the caller's `_zache_bundle_files`, `_names` and
+# `_modes`; one not valid is named by its file, its mode `invalid`.
+_zache_bundle_records() {
+    local _zache_f $_zache_fields_rec
+    local -a _zache_w
+    _zache_bundle_files=() _zache_bundle_names=() _zache_bundle_modes=()
+    for _zache_f in $_zache_part/bundle/+*(N); do
+        _zache_w=(invalid $_zache_f)
+        # Its words: the mode and the bundle's file.
+        ! _zache_rec_read bundle ${_zache_f:t} 2>/dev/null || _zache_rec_words
+        _zache_bundle_files+=("$_zache_f")
+        _zache_bundle_modes+=("$_zache_w[1]")
+        _zache_bundle_names+=("${${_zache_w[2]:t}%.zache}")
+    done
+}
+
+# Lists OWNER's entries (of DIR alone, when given) into `_zache_fs` and
+# `_zache_ns`. -r also reads those named `+…`, for each one's name in
+# `_zache_ts`, label in `_zache_ls`, and whether it was read in `_zache_rs`.
+# `_zache` lists by its own globs, so Tab loads no tool.
+_zache_entries() {
+    local _zache_read= _zache_entry_name _zache_label $_zache_fields_rec \
+        $_zache_fields_item
+    local -a $_zache_lists_item
+    local -i _zache_j _zache_r
+    if [[ $1 == -r ]]; then
+        _zache_read=1
+        shift
+    fi
+    # A `.` name outside comp/ is not zache's.
+    if [[ $1 == comp ]]; then
+        _zache_comp_entries ${2-}
+    else
+        _zache_fs=($_zache_part/${2:-$1}/*(N)) _zache_ns=(${_zache_fs:t})
+    fi
+    [[ -n $_zache_read ]] || return 0
+    _zache_ts=() _zache_ls=() _zache_rs=()
+    for (( _zache_j = 1; _zache_j <= $#_zache_ns; _zache_j++ )); do
+        _zache_r=0
+        if [[ ${_zache_ns[_zache_j]#.} == +* ]] &&
+           _zache_rec_read ${_zache_fs[_zache_j]:h:t} ${_zache_fs[_zache_j]:t} 2>/dev/null &&
+           _zache_line_items $_zache_rec_state; then
+            _zache_r=1
+        fi
+        _zache_entry_label ${_zache_fs[_zache_j]:t} \
+            $_zache_r
+        _zache_ts+=("$_zache_entry_name") _zache_ls+=("$_zache_label")
+        _zache_rs+=($_zache_r)
+    done
+}
+
+# The root's other partitions: in `_zache_found` those clean may remove, by the
+# name's rule, private and holding only this format's directories; in
+# `_zache_skipped` those failing that, in `_zache_others` other formats'.
+_zache_cli_partitions() {
+    local _zache_f _zache_self=
+    local -a _zache_left _zache_all \
+        _zache_ds=($_zache_store_dirs $_zache_run_dirs $_zache_call_dirs
+            $_zache_comp_dirs $_zache_bundle_dirs ${_zache_comp_dump:h})
+    local -A _zache_stat
+    local -i _zache_ok
+    _zache_found=()
+    _zache_all=(${_zache_part:h}/[0-9]##-${~_zache_name_part}-${~_zache_name_part}-${~_zache_name_part}(N/))
+    _zache_others=(${_zache_all:#${_zache_part:h}/$_zache_format-*})
+    # By inode: a case-insensitive file system spells one directory many ways.
+    builtin zstat -L -H _zache_stat -- $_zache_part 2>/dev/null &&
+        _zache_self=$_zache_stat[device]:$_zache_stat[inode]
+    _zache_skipped=()
+    for _zache_f in ${(M)_zache_all:#${_zache_part:h}/$_zache_format-*}; do
+        _zache_stat=() _zache_ok=0
+        if builtin zstat -L -H _zache_stat -- $_zache_f 2>/dev/null; then
+            [[ $_zache_stat[device]:$_zache_stat[inode] == $_zache_self ]] && continue
+            if _zache_dir_safe closed; then
+                _zache_left=($_zache_f/*(DN:t))
+                _zache_left=(${_zache_left:|_zache_ds})
+                if (( ! $#_zache_left )); then
+                    _zache_left=($_zache_f/*(DN^/))
+                    (( $#_zache_left )) || _zache_ok=1
+                fi
+            fi
+        fi
+        if (( _zache_ok )); then
+            _zache_found+=($_zache_f)
+        else
+            _zache_skipped+=($_zache_f)
+        fi
+    done
+}
+
+# Completions, kept failures (`.` names) and --at's records (`+` names).
+_zache_comp_entries() {
+    case ${1-} in
+        (comp) _zache_fs=($_zache_part/comp/^+*(N)) ;;
+        (failed) _zache_fs=($_zache_part/comp/.*(N)) ;;
+        (at) _zache_fs=($_zache_part/comp/+*(N)) ;;
+        (*) _zache_fs=($_zache_part/comp/^+*(N) $_zache_part/comp/.*(N)
+                $_zache_part/comp/+*(N)) ;;
+    esac
+    _zache_ns=(${_zache_fs:t})
+}
+
+# The paths of --at's records and failures, for Tab.
+_zache_comp_places() {
+    local -a _zache_fs _zache_ns _zache_ts _zache_ls _zache_rs
+    local -i _zache_j
+    _zache_places=()
+    _zache_entries -r comp
+    for (( _zache_j = 1; _zache_j <= $#_zache_ns; _zache_j++ )); do
+        (( _zache_rs[_zache_j] )) && [[ $_zache_ts[_zache_j] == /* ]] &&
+            _zache_places+=("$_zache_ts[_zache_j]")
+    done
+    _zache_places=(${(u)_zache_places})
+    return 0
+}
+
+# Names the completions PATTERN would match with a leading `_`.
+_zache_comp_hint() {
+    local -a _zache_fs _zache_ns _zache_found_names
+    [[ $1 == _* ]] && return 0
+    _zache_comp_entries
+    _zache_found_names=(${(M)${(@)_zache_ns#.}:#${~:-_$1}})
+    (( $#_zache_found_names )) &&
+        print -r -- "  a completion's name starts with _: ${(j:, :)${(@uq+)_zache_found_names}}"
+    return 0
+}
+
+# 0, worded in `_zache_why`, when a run record is invalid because its kept file
+# is gone.
+_zache_run_gone() {
+    local _zache_src_path=$_zache_part/run_src/${_zache_rec_body%% *}
+    [[ $_zache_rec_type == [fp] && -n $_zache_rec_body ]] &&
+        [[ ! -e $_zache_src_path ||
+           ( $_zache_rec_type == f && ! -e $_zache_src_path.zwc ) ]] ||
+        return 1
+    _zache_why='its kept file cannot be found or reached (removed outside zache, or past a path limit)'
+}

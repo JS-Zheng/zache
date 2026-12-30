@@ -1,0 +1,125 @@
+#!/usr/bin/env zsh
+#
+# tests/bench/miss [-n CALLS] [-r ROUNDS] [-z ZSH] [-p PLUGIN]... [-k]
+#
+# What one miss of each kind costs beside its plain line, in ms: minimum,
+# median, third quartile, maximum. Each call's input changed, so its producer
+# runs again. Outputs: one line, and scripts of functions of 24 and 64 KB, as a
+# script's parse is what grows with size. Several -p compare those checkouts,
+# their rounds alternating with the plain line's; one checkout given twice shows
+# the error. A call that fails, or whose producer did not run, is an error. -k
+# keeps the scratch directory. Take absolute numbers from a quiet host only.
+emulate -L zsh -o err_return -o no_unset
+
+local calls=9 rounds=5 keep=0 opt root=${0:A:h:h:h} zsh_bin
+local -a plugins
+while getopts 'n:r:z:p:k' opt; do
+    case $opt in
+        (n) calls=$OPTARG ;;
+        (r) rounds=$OPTARG ;;
+        (z) export ZSH_TEST_BIN=$OPTARG ;;
+        (p) plugins+=(${OPTARG:A}) ;;
+        (k) keep=1 ;;
+        (*) print -ru2 -- 'usage: tests/bench/miss [-n CALLS] [-r ROUNDS] [-z ZSH] [-p PLUGIN]... [-k]'; return 2 ;;
+    esac
+done
+zsh_bin=$($root/tests/lib/zsh_test_bin) || return 2
+(( $#plugins )) || plugins=($root)
+
+local dir=$(mktemp -d "${TMPDIR:-/tmp}/zache-miss.XXXXXX") i p r
+[[ -n $dir && -d $dir ]] || return 2
+# zsh runs no EXIT trap on a signal left at its default.
+(( keep )) || trap 'command rm -rf -- $dir' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p $dir/out $dir/bin $dir/plain/home
+print -r -- '#compdef tool
+x=1' > $dir/out/line
+local text kb
+for kb in 24 64; do
+    text=$'#compdef tool\n'
+    for (( i = 1; $#text < kb * 1024; i++ )); do
+        text+="f$i() { local a=\$1; [[ -n \$a ]] && print -r -- \"\${a#x}\" || return 1; }"$'\n'
+    done
+    print -rn -- $text > $dir/out/${kb}KB
+done
+print -r -- '#!/bin/sh
+echo run >> "$HOME/log"
+exec /bin/cat "$OUT/$1"' > $dir/bin/gen
+chmod +x $dir/bin/gen
+for (( i = 1; i <= $#plugins; i++ )); do
+    p=$plugins[i]
+    mkdir -p $dir/$i/home $dir/$i/plugin
+    cp -R $p/lib $p/functions $p/zache.plugin.zsh $dir/$i/plugin/
+    command rm -f -- $dir/$i/plugin/lib/*.zwc(N) $dir/$i/plugin/functions/*.zwc(N)
+    env -i HOME=$dir/$i/home PATH=/usr/bin:/bin \
+        $zsh_bin -fc ". $dir/$i/plugin/zache.plugin.zsh; zache compile >/dev/null"
+done
+
+print -r -- '
+zmodload zsh/datetime
+[[ -z $PLUGIN ]] || . $PLUGIN/zache.plugin.zsh
+export V=
+f() { typeset -g X="$(gen $size)" }
+plain=(
+    run        "REPLY=\$(gen \$size)"
+    path       "gen \$size > \$HOME/o"
+    source     "gen \$size > \$HOME/o && zcompile -U \$HOME/o && source \$HOME/o"
+    completion "gen \$size > \$HOME/_o"
+    call       f
+)
+zache=(
+    run        "zache run --var V r -- gen \$size"
+    path       "zache run --path --var V p -- gen \$size"
+    source     "zache run --source --var V s -- gen \$size && source \$REPLY"
+    completion "zache completion --var V _c -- gen \$size"
+    call       "zache call -v X --var V c -- f"
+)
+[[ -n $PLUGIN ]] && lines=("${(@kv)zache}") || lines=("${(@kv)plain}")
+for kind in run path source completion call; do
+    line=${lines[(( ${lines[(Ie)$kind]} + 1 ))]}
+    for size in line 24KB 64KB; do
+        # The first loads what a miss needs, once a shell.
+        for (( n = 0; n <= CALLS; n++ )); do
+            V=$ROUND.$size.$n
+            : > $HOME/log
+            s=$EPOCHREALTIME
+            eval $line
+            rc=$?
+            t=$(( (EPOCHREALTIME - s) * 1000 ))
+            [[ $rc == 0 && $(<$HOME/log) == run ]] || {
+                print -ru2 -- "$kind $size: status $rc, runs: $(<$HOME/log)"
+                exit 1
+            }
+            (( ! n )) || print -r -- $kind $size $t
+        done
+    done
+done' > $dir/child.zsh
+
+for (( r = 1; r <= rounds; r++ )); do
+    for i in plain {1..$#plugins}; do
+        p=$dir/$i/plugin
+        [[ $i != plain ]] || p=
+        env -i HOME=$dir/$i/home PATH=$dir/bin:/usr/bin:/bin TMPDIR=$dir \
+            OUT=$dir/out PLUGIN=$p CALLS=$calls ROUND=$r \
+            $zsh_bin -f $dir/child.zsh > $dir/$i/round.$r
+    done
+done
+
+print -r -- "$($zsh_bin -fc 'print -r -- zsh $ZSH_VERSION'), $calls calls by $rounds rounds, ms per miss: min median q3 max; load: $(uptime | sed 's/.*averages*: *//')"
+for (( i = 1; i <= $#plugins; i++ )); do print -r -- "$i: $plugins[i]"; done
+local kind size
+local -a row
+for kind in run path source completion call; do
+    for size in line 24KB 64KB; do
+        for i in plain {1..$#plugins}; do
+            # Not by the (n) flag, which puts 2.8 before 2.18.
+            row=($(command awk -v k=$kind -v s=$size '$1 == k && $2 == s { print $3 }' $dir/$i/round.* |
+                LC_ALL=C command sort -n))
+            printf '%-11s %-5s %-6s %8.2f %8.2f %8.2f %8.2f\n' $kind $size $i \
+                $row[1] $row[(( ($#row + 1) / 2 ))] $row[(( ($#row * 3 + 3) / 4 ))] $row[-1]
+        done
+    done
+done
+(( ! keep )) || print -r -- "kept: $dir"

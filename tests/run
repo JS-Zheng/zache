@@ -1,0 +1,91 @@
+#!/bin/sh
+#
+# tests/run                 tests/unit, tests/e2e and tests/contract
+# tests/run PATH...         those files, or those directories' .bats files
+# tests/run [bats args]     Bats itself, when any argument is an option
+#
+# Each file runs in a Bats of its own, ZACHE_TEST_JOBS at a time, by xargs, as
+# Bats's --jobs needs GNU parallel. 1 when a file failed or ran no test, 2
+# when a path names none.
+set -eu
+
+# A CI service may start this with SIGPIPE ignored, which sh cannot undo and zsh
+# can: `zache ... | head -1` would print a write error the tests do not expect.
+if [ -z "${ZACHE_TEST_SIGPIPE-}" ]; then
+    ZACHE_TEST_SIGPIPE=1 exec "${ZSH_TEST_BIN:-zsh}" -fc 'trap - PIPE; exec "$0" "$@"' "$0" "$@"
+fi
+
+ROOT_DIR=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+BATS_BIN=$ROOT_DIR/tests/deps/bats-core/bin/bats
+
+if [ ! -x "$BATS_BIN" ]; then
+    printf '%s\n' 'Bats is missing; run make test-deps' >&2
+    exit 1
+fi
+
+export BATS_LIB_PATH="$ROOT_DIR/tests/deps"
+[ "$#" -gt 0 ] || set -- "$ROOT_DIR/tests/unit" "$ROOT_DIR/tests/e2e" "$ROOT_DIR/tests/contract"
+
+for arg; do
+    case $arg in
+        (-*) exec "$BATS_BIN" "$@" ;;
+    esac
+done
+
+out=$(mktemp -d "${TMPDIR:-/tmp}/zache-run.XXXXXX")
+[ -n "$out" ] && [ -d "$out" ] || exit 1
+trap 'rm -rf -- "$out"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+none=
+: > "$out/list"
+for arg; do
+    if [ -d "$arg" ]; then
+        find "$arg" -maxdepth 1 -name '*.bats' -type f | LC_ALL=C sort > "$out/dir"
+        [ -s "$out/dir" ] || none="$none $arg"
+        cat "$out/dir" >> "$out/list"
+    elif [ -f "$arg" ]; then
+        printf '%s\n' "$arg" >> "$out/list"
+    else
+        none="$none $arg"
+    fi
+done
+if [ -n "$none" ]; then
+    printf '%s\n' "tests/run: no .bats file in:$none" >&2
+    exit 2
+fi
+# As a number: BSD wc pads it with blanks.
+count=$(($(wc -l < "$out/list")))
+
+# By index, so a path may hold blanks.
+jobs=${ZACHE_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
+seq 1 "$count" |
+    BATS_BIN=$BATS_BIN OUT=$out xargs -P "$jobs" -n 1 sh -c '
+        f=$(sed -n "$1p" "$OUT/list")
+        status=0
+        "$BATS_BIN" "$f" > "$OUT/$1" 2>&1 || status=$?
+        echo "$status" > "$OUT/$1.status"' sh
+
+failed= skipped=0
+n=1
+while [ "$n" -le "$count" ]; do
+    f=$(sed -n "${n}p" "$out/list")
+    printf '# %s\n' "$f"
+    cat "$out/$n"
+    if [ "$(cat "$out/$n.status")" != 0 ]; then
+        failed="$failed $f"
+    elif [ "$(sed -n 1p "$out/$n")" = 1..0 ]; then
+        printf '%s\n' "tests/run: no test ran in $f"
+        failed="$failed $f"
+    fi
+    skipped=$((skipped + $(grep -c '^ok [0-9]* .* # skip' "$out/$n" || :)))
+    n=$((n + 1))
+done
+skips=
+[ "$skipped" -eq 0 ] || skips=" ($skipped tests skipped)"
+if [ -n "$failed" ]; then
+    printf '# failed:%s%s\n' "$failed" "$skips"
+    exit 1
+fi
+printf '# all %s files passed%s\n' "$count" "$skips"

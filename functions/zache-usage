@@ -1,0 +1,102 @@
+# Usage: the options a common call does not give, and the line for a bad one.
+# Loaded by `_zache_from` at the first need, on and off, so it runs on zsh 5.0
+# too; its functions run under their caller's prologue.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases -o local_options -o local_traps
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# ======================================================================
+# part: request
+# ======================================================================
+
+# Prints help, or 3 for an option zache does not take.
+_zache_other_option() {
+    if [[ $1 == (-h|--help) ]]; then
+        _zache_load zache-help help $_zache_cmd
+        return
+    fi
+    _zache_usage $_zache_cmd "unknown option:" "$1"
+}
+
+# -o's rules against the other options. Its path is made absolute before a
+# function that may change directory runs.
+_zache_dest_rules() {
+    local _zache_opt=
+    [[ $_zache_req_dest == /* ]] || _zache_req_dest=$PWD/$_zache_req_dest
+    [[ -z $_zache_req_at ]] ||
+        _zache_usage completion '--at and -o are two places: give one' || return
+    [[ $_zache_req_form != *s* ]] ||
+        _zache_usage run '-o never compiles: --source takes no -o' || return
+    [[ $_zache_req_form != *p* ]] || _zache_opt=--path
+    [[ -z $_zache_req_force ]] || _zache_opt=--force
+    [[ -z $_zache_req_keep ]] || _zache_opt=--keep-failure
+    [[ -z $_zache_opt ]] ||
+        _zache_usage $_zache_cmd "-o keeps nothing and is never judged: it takes no $_zache_opt" || return
+    return 0
+}
+
+# With -o or --at the file names the completion.
+_zache_place_operands() {
+    local _zache_opt=${${_zache_req_dest:+-o}:---at}
+    if (( $# )) && [[ $1 != -- ]]; then
+        _zache_usage completion "with $_zache_opt the name is the file's: takes -- <command> [args...], no _name"
+    else
+        _zache_usage completion "with $_zache_opt takes -- <command> [args...]"
+    fi
+}
+
+# An option after the key is the likely slip.
+_zache_operands_bad() {
+    local _zache_what=key _zache_prod=command
+    [[ $_zache_cmd != completion ]] || _zache_what=_name
+    [[ $_zache_cmd != call ]] || _zache_prod=function
+    [[ ${2-} != -?* || $2 == -- ]] ||
+        _zache_usage $_zache_cmd "options come before the $_zache_what:" "$2" || return
+    # `-` ends the options, but is no key.
+    if [[ ${1-} == - ]]; then
+        _zache_req_key=$1
+        if [[ $_zache_cmd == completion ]]; then
+            _zache_name_bad
+        else
+            _zache_key_bad
+        fi
+        return
+    fi
+    if [[ $_zache_cmd == completion ]]; then
+        _zache_usage completion "takes [<_name>] -- <command> [args...]"
+    else
+        _zache_usage $_zache_cmd "takes [<key>] -- <$_zache_prod> [args...]"
+    fi
+}
+
+_zache_key_bad() {
+    _zache_usage $_zache_cmd "a key is $_zache_key_rule; or leave it out ($_zache_cmd -- ...):" "$_zache_req_key"
+}
+
+_zache_var_refused() {
+    _zache_usage $_zache_cmd 'not a variable name, or one starting with _zache:' "$1"
+}
+
+_zache_name_bad() {
+    if [[ -n $_zache_req_dest$_zache_req_at ]]; then
+        _zache_usage completion "with ${${_zache_req_dest:+-o}:---at} the file's name is the _name: $_zache_name_rule:" "$_zache_req_key"
+    else
+        _zache_usage completion "a _name is $_zache_name_rule:" "$_zache_req_key"
+    fi
+}
+
+# ======================================================================
+# part: command
+# ======================================================================
+
+# A target a hit cannot assign: 3; or, with no WANT (a call), told once and 0,
+# as the function still runs.
+_zache_target_bad() {
+    if [[ -z ${3-} ]]; then
+        _zache_tell "call: $1 is $2 before the call, which a hit cannot replace; nothing is kept, and the function runs at each call"
+    else
+        local _zache_article=a
+        [[ $2 != [aeiou]* ]] || _zache_article=an
+        _zache_usage ${${_zache_brew:+brew}:-$_zache_cmd} "$1 is $_zache_article $2, not a $3"
+    fi
+}

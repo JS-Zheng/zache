@@ -1,0 +1,90 @@
+#!/bin/sh
+#
+# tests/stamp [--check | --agree | --list]
+#
+# Writes the build token, a checksum of lib/, functions/ and the entry, into each
+# of them, so a running shell refuses files of another
+# version. Run it where a build becomes loadable: a branch's last commit
+# before a merge, and a release.
+#   --check  exits 1 when the token is stale
+#   --agree  exits 1 when the files do not share one token
+#   --list   prints the files it covers, but lib/zache-command.zsh and
+#            zache.plugin.zsh, which hold the token
+# A file that does not hold its token line exactly once is always 1.
+set -eu
+LC_ALL=C
+export LC_ALL
+root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+base=$root/lib/zache-command.zsh
+entry=$root/zache.plugin.zsh
+# The forms of the token's lines are the protocol between builds: never change
+# them. test_helper.bash's `other_build_sed` copies one.
+base_line='^typeset -g _zache_build=[0-9]*$'
+entry_line='^    (( _zache_build == [0-9]* && ! _zache_stale )) ||$'
+file_line='^\[\[ \${_zache_build-} == [0-9]* \]\] || { _zache_stale=1; return 2 }$'
+once() {
+    [ "$(grep -c -- "$1" "$2")" = 1 ] && return
+    echo "tests/stamp: ${2#"$root"/} does not hold its token line once"
+    exit 1
+}
+check=
+[ "${1-}" = --check ] && check=1
+# Not a .zwc nor a stray copy (`zache-status.orig`).
+mode=${1-}
+case $mode in
+    (''|--check|--agree|--list) ;;
+    (*) echo "usage: tests/stamp [--check | --agree | --list]"; exit 2 ;;
+esac
+set --
+for f in "$root"/lib/zache-store.zsh "$root"/functions/zache-*; do
+    case ${f#"$root"/functions/} in
+        # Of no build: it mends files of two.
+        (zache-compile|zache-reload|zache-*[!a-z-]*) ;;
+        (*) set -- "$@" "$f" ;;
+    esac
+done
+if [ "$mode" = --list ]; then
+    for f in "$@"; do
+        echo "${f#"$root"/}"
+    done
+    exit 0
+fi
+once "$base_line" "$base"
+once "$entry_line" "$entry"
+for f in "$@"; do
+    once "$file_line" "$f"
+done
+entry_is() { grep -qxF -- "    (( _zache_build == $1 && ! _zache_stale )) ||" "$entry"; }
+have=$(sed -n 's/^typeset -g _zache_build=\([0-9]*\)$/\1/p' "$base")
+if [ "$mode" = --agree ]; then
+    for f in "$@"; do
+        grep -qxF -- "[[ \${_zache_build-} == $have ]] || { _zache_stale=1; return 2 }" "$f" || {
+            echo "tests/stamp: ${f#"$root"/} does not hold lib/zache-command.zsh's token $have"
+            exit 1
+        }
+    done
+    entry_is "$have" || {
+        echo "tests/stamp: zache.plugin.zsh does not hold lib/zache-command.zsh's token $have"
+        exit 1
+    }
+    exit 0
+fi
+token=$(sed -e "/$base_line/d" -e "/$file_line/d" -e "/$entry_line/d" "$base" "$@" "$entry" |
+    cksum | cut -d' ' -f1)
+want="[[ \${_zache_build-} == $token ]] || { _zache_stale=1; return 2 }"
+if [ -n "$check" ]; then
+    stale=
+    [ "$have" = "$token" ] && entry_is "$token" || stale=1
+    for f in "$@"; do
+        grep -qxF -- "$want" "$f" || stale=1
+    done
+    [ -z "$stale" ] && exit 0
+    echo "stale build token ($have, want $token): run tests/stamp"
+    exit 1
+fi
+sed "s/$base_line/typeset -g _zache_build=$token/" "$base" > "$base.new" && mv "$base.new" "$base"
+sed "s/$entry_line/    (( _zache_build == $token \&\& ! _zache_stale )) ||/" "$entry" > "$entry.new" && mv "$entry.new" "$entry"
+for f in "$@"; do
+    sed "s/$file_line/$want/" "$f" > "$f.new" && mv "$f.new" "$f"
+done
+echo "build token $token"

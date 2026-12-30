@@ -1,0 +1,139 @@
+# What a call does and says when something fails: the producer (told, or kept
+# with --keep-failure), a write to the store, a record not valid. Loaded by
+# `_zache_from` at the first need, on and off, so it runs on zsh 5.0 too; its
+# functions run under their caller's prologue.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases -o local_options -o local_traps
+# Refuses a lib of another build (`_zache_load`).
+[[ ${_zache_build-} == 303963428 ]] || { _zache_stale=1; return 2 }
+
+# ======================================================================
+# part: text
+# ======================================================================
+
+# Words a failure in `_zache_cause`: `line` for the call's own line, `run` or
+# `comp` for a kept record as the tools show it. STATUS 0 is a completion's
+# output without `#compdef`.
+_zache_fail_cause() {
+    if [[ $2 == 0 && $1 != run ]]; then
+        if [[ $1 == line ]]; then
+            _zache_cause='does not start with #compdef, so not a completion; for a script, use zache run'
+        else
+            _zache_cause='failed (output not #compdef)'
+        fi
+    else
+        local _zache_q
+        _zache_quote "$2"
+        _zache_cause="failed (status $_zache_q)"
+    fi
+}
+
+_zache_clean_hint() {
+    _zache_clean="zache clean $1 ${(q+)2}"
+}
+
+# REPLY set in a `$(…)` or `<(…)` that ends with the call.
+_zache_run_lost() {
+    local _zache_q _zache_do=eval
+    _zache_quote $_zache_req_key
+    [[ $_zache_req_form != f ]] || _zache_do=source
+    print -ru2 -- "zache: run: $_zache_q: the output goes to REPLY, which \$(...) and <(...) lose: write the line without them, with && $_zache_do \"\$REPLY\" after it"
+}
+
+# A completion's earlier file goes with the retry, as clean removes both.
+_zache_fail_retry() {
+    local _zache_clean
+    _zache_clean_hint $1 $2
+    _zache_retry='later calls return 2 silently until an input changes'
+    if [[ $1 == completion ]] &&
+       [[ $2 != */* && -f $_zache_part/comp/$2 || $2 == */* && -f $2 ]]; then
+        # clean keeps a --at's file another has changed.
+        _zache_retry+=" (the earlier file serves); retry, also removing it${${(M)2:#*/*}:+ unless it changed since zache wrote it}: $_zache_clean"
+    else
+        _zache_retry+="; retry: $_zache_clean"
+    fi
+}
+
+# The retry is told only for a kept failure: later calls are silent.
+_zache_fail_tell() {
+    local _zache_retry _zache_q
+    _zache_quote ${_zache_req_at:-${_zache_req_dest:-$_zache_req_key}}
+    (( $# < 2 )) || _zache_fail_cause line $2
+    if (( $1 == 1 )); then
+        _zache_fail_retry $_zache_cmd ${_zache_req_at:-$_zache_req_key}
+        print -ru2 -- "zache: $_zache_cmd: $_zache_q: $_zache_cause; $_zache_retry"
+    else
+        print -ru2 -- "zache: $_zache_cmd: $_zache_q: $_zache_cause"
+    fi
+}
+
+# Tells a write that failed at PATH, after the system's own line, when the step
+# left one in `_zache_why`. 1.
+_zache_store_failed() {
+    [[ -z ${_zache_why-} ]] || (( ${_zache_told_stores[(Ie)$1]} )) ||
+        print -ru2 -- $_zache_why
+    _zache_store_line $1
+    return 1
+}
+
+# What stands at the path is not judged, so the line never guesses.
+_zache_store_line() {
+    _zache_tell "store write failed: ${(q+)1}; check space and permissions, remove anything in its way, or set zstyle ':zache:' dir"
+    (( ${_zache_told_stores[(Ie)$1]} )) || _zache_told_stores+=("$1")
+}
+
+_zache_dump_line() {
+    _zache_tell "cannot remove compinit's dump, which is out of date: ${(q+)1}; check the permissions of its directory"
+}
+
+# Names the list in the lib's `_zache_store_writes`.
+_zache_writes_line() {
+    _zache_tell "cannot load zf_${(j:, zf_:)_zache_write_tools} (zsh/files) or sysparams (zsh/system), which writing to the store needs; nothing is stored"
+}
+
+# ======================================================================
+# part: store
+# ======================================================================
+
+_zache_store_rm() {
+    local _zache_sub=$1
+    shift
+    _zache_store_dir "$_zache_part" $_zache_sub &&
+        _zache_store_writes || return 1
+    builtin zf_rm -f -- $_zache_part/$_zache_sub/${^@} 2>/dev/null
+    return 0
+}
+
+# ======================================================================
+# part: miss
+# ======================================================================
+
+# Keeps the failure when asked to and on, else only tells it. Returns 2.
+_zache_fail() {
+    _zache_fail_cause line $1
+    if [[ -n $_zache_req_force || -z $_zache_req_keep || -z $_zache_part ]]; then
+        _zache_fail_tell 0
+    elif [[ $_zache_cmd == run ]]; then
+        _zache_fail_keep run $_zache_req_name $1
+    else
+        _zache_fail_keep comp .$_zache_req_name $1
+    fi
+    return 2
+}
+
+# Records the failure, so calls of this state return 2 silently.
+_zache_fail_keep() {
+    if _zache_rec_write $1 $2 x $_zache_obs_line "$_zache_said" $3; then
+        _zache_fail_tell 1
+    else
+        _zache_fail_tell 0
+    fi
+}
+
+# Removes an invalid completion file, or compinit would load it while the
+# producer fails. A --at's record is never read by compinit, and the file at
+# its path is the user's.
+_zache_comp_invalid() {
+    [[ -z $_zache_req_at_path ]] || return 0
+    _zache_comp_change _zache_store_rm comp $_zache_req_name
+    return 0
+}

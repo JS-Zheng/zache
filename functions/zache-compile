@@ -1,0 +1,174 @@
+# zache compile [--check | --clean]
+#
+# Compiles zache's files to `.zwc`. zsh reads a `.zwc` while it is not older
+# than its file, to the second; the stamp file records sizes and times to catch
+# an update that keeps older times.
+#
+# The lib runs this source with the plugin's directory and the words given
+# (`_zache_compile`), also when its files are of two builds: it holds no build
+# token and uses nothing of the lib's, `_zache_zwc_whole` a copy. That lib may be
+# of another build: the words it gives and this file's last line stay.
+emulate -LR zsh -o no_multibyte -o extended_glob -o no_aliases
+local _zache_home=$1 _zache_task=compile _zache_f _zache_tmp _zache_rel \
+    _zache_line _zache_data= _zache_bad=
+local _zache_stamp=$_zache_home/.zwc-stamp
+local -a _zache_files _zache_tmps _zache_size
+local -A _zache_was _zache_stat
+local -i _zache_failed=0 _zache_removed=0 _zache_i
+shift
+case $#:${1-} in
+    (0:) ;;
+    (1:(--check|--clean)) _zache_task=${1#--} ;;
+    (1:-?*) _zache_bad="unknown option: ${(q+)1}" ;;
+    (*) _zache_bad='takes --check, --clean or nothing' ;;
+esac
+if [[ -n $_zache_bad ]]; then
+    print -ru2 -- "zache: compile: $_zache_bad"
+    return 3
+fi
+{
+    zmodload -F zsh/files b:zf_mv b:zf_rm &&
+        zmodload -F zsh/stat b:zstat &&
+        zmodload -F zsh/system b:sysread p:sysparams
+} 2>/dev/null || {
+    print -ru2 -- 'zache: compile: cannot load zf_mv, zf_rm (zsh/files), zstat (zsh/stat) or sysread (zsh/system)'
+    return 2
+}
+# By name, so a stray copy beside them is left alone. The two that mend files of
+# two builds are never read from a `.zwc`.
+_zache_files=($_zache_home/lib/zache-{command,store}.zsh $_zache_home/functions/zache-[a-z-]##(N))
+_zache_files=(${_zache_files:#*/zache-(compile|reload)})
+
+_zache_compile_whole() {
+    local _zache_header= _zache_lo _zache_mid _zache_hi
+    { builtin sysread -s 8 _zache_header <$1 } 2>/dev/null
+    (( $#_zache_header == 8 )) || return 1
+    builtin zstat -A _zache_size +size -- $1 2>/dev/null || return 1
+    _zache_lo=${_zache_header[6]} _zache_mid=${_zache_header[7]} \
+        _zache_hi=${_zache_header[8]}
+    (( _zache_size[1] == 2 * (#_zache_lo + 256 * #_zache_mid + 65536 * #_zache_hi) ))
+}
+
+# Every file is compiled aside, then the old `.zwc` go before the first new one
+# comes, so a kill leaves files of two builds only between the removals.
+_zache_compile_all() {
+    for _zache_f in $_zache_files; do
+        # The rename would move into a directory. zcompile's own line would name
+        # the temporary file.
+        if [[ ! -w $_zache_f:h || -d $_zache_f.zwc ]]; then
+            print -ru2 -- "zache: compile: cannot write ${(q+)${:-$_zache_f.zwc}}"
+            _zache_failed=2
+            continue
+        fi
+        _zache_tmp=$_zache_f:h/.zache-compile-$sysparams[pid]-$_zache_f:t.zwc
+        _zache_tmps+=($_zache_tmp)
+        builtin zf_rm -f -- $_zache_tmp 2>/dev/null
+        # By names alone: zsh 5.9's zcompile fails on most CJK paths.
+        if ! ( builtin cd -q -- $_zache_f:h &&
+               builtin zcompile -U $_zache_tmp:t $_zache_f:t ) ||
+           ! _zache_compile_whole $_zache_tmp ||
+           ! builtin zstat -H _zache_stat -- $_zache_f 2>/dev/null; then
+            print -ru2 -- "zache: compile: cannot compile ${(q+)_zache_f}"
+            _zache_failed=2
+            continue
+        fi
+        _zache_data+="$_zache_stat[size] $_zache_stat[mtime] ${_zache_f#$_zache_home/}"$'\n'
+    done
+    # <size> <mtime> <path in the plugin>
+    _zache_tmp=$_zache_home/.zache-compile-$sysparams[pid]-stamp
+    _zache_tmps+=($_zache_tmp)
+    # A new file, never through a link planted at the name.
+    builtin zf_rm -f -- $_zache_tmp 2>/dev/null
+    if [[ -d $_zache_stamp ]] ||
+       ! () {
+           emulate -LR zsh -o no_multibyte -o no_aliases -o no_clobber
+           trap '' XFSZ
+           print -rn -- $2 >$1
+       } $_zache_tmp "$_zache_data" 2>/dev/null ||
+       ! builtin zstat -A _zache_size +size -- $_zache_tmp 2>/dev/null ||
+       (( _zache_size[1] != $#_zache_data )); then
+        print -ru2 -- "zache: compile: cannot write ${(q+)_zache_stamp}"
+        _zache_failed=2
+    fi
+    if (( _zache_failed )); then
+        print -ru2 -- 'zache: compile: no .zwc is replaced'
+        return
+    fi
+    builtin zf_rm -f -- ${^_zache_files}.zwc 2>/dev/null
+    # The first last: by it alone the load sees that all are there.
+    for (( _zache_i = $#_zache_files; _zache_i; _zache_i-- )); do
+        _zache_f=$_zache_files[_zache_i].zwc
+        if builtin zf_mv -f -- $_zache_tmps[_zache_i] $_zache_f 2>/dev/null; then
+            print -r -- "compiled: ${(q+)_zache_f}"
+        else
+            print -ru2 -- "zache: compile: cannot write ${(q+)_zache_f}"
+            _zache_failed=2
+        fi
+    done
+    builtin zf_mv -f -- $_zache_tmp $_zache_stamp 2>/dev/null || {
+        print -ru2 -- "zache: compile: cannot write ${(q+)_zache_stamp}"
+        _zache_failed=2
+    }
+}
+
+_zache_compile_check() {
+    if [[ -r $_zache_stamp ]]; then
+        for _zache_line in "${(@f)$(<$_zache_stamp)}"; do
+            _zache_was[${_zache_line#* * }]=${_zache_line% *}
+        done
+    fi
+    for _zache_f in $_zache_files; do
+        _zache_rel=${_zache_f#$_zache_home/} _zache_bad=
+        # `-nt` compares to the nanosecond, for a change within the second the
+        # `.zwc` was written.
+        if [[ ! -e $_zache_f.zwc ]]; then
+            _zache_bad="missing: ${(q+)${:-$_zache_f.zwc}}"
+        elif [[ $_zache_f -nt $_zache_f.zwc ]]; then
+            _zache_bad="older than its file: ${(q+)${:-$_zache_f.zwc}}"
+        elif ! builtin zstat -H _zache_stat -- $_zache_f 2>/dev/null ||
+             [[ ${_zache_was[$_zache_rel]-} != "$_zache_stat[size] $_zache_stat[mtime]" ]]; then
+            _zache_bad="changed since compiled: ${(q+)_zache_f}"
+        elif ! _zache_compile_whole $_zache_f.zwc; then
+            _zache_bad="cut short: ${(q+)${:-$_zache_f.zwc}}"
+        elif ! ( builtin cd -q -- $_zache_f:h &&
+                 builtin zcompile -t $_zache_f:t.zwc ) >/dev/null 2>&1; then
+            _zache_bad="compiled by another zsh: ${(q+)${:-$_zache_f.zwc}}"
+        fi
+        [[ -n $_zache_bad ]] || continue
+        print -r -- $_zache_bad
+        _zache_failed=1
+    done
+    (( ! _zache_failed )) || print -r -- 'zache compile compiles them again'
+}
+
+# Also the `.zwc` of a file an update dropped, and what a killed compile left.
+_zache_compile_clean() {
+    for _zache_f in $_zache_home/lib/zache(|-[a-z]##).zsh.zwc(N) \
+        $_zache_home/functions/zache-[a-z-]##.zwc(N) \
+        $_zache_home/{lib/,functions/,}.zache-compile-*(N) \
+        $_zache_stamp(N); do
+        builtin zf_rm -f -- $_zache_f 2>/dev/null
+        if [[ -e $_zache_f || -L $_zache_f ]]; then
+            print -ru2 -- "zache: compile: cannot remove ${(q+)_zache_f}"
+            _zache_failed=2
+        else
+            print -r -- "removed: ${(q+)_zache_f}"
+            _zache_removed+=1
+        fi
+    done
+    (( _zache_removed || _zache_failed )) ||
+        print -r -- 'removed nothing: no file zache compile made'
+}
+
+{
+    case $_zache_task in
+        (compile) _zache_compile_all ;;
+        (check) _zache_compile_check ;;
+        (clean) _zache_compile_clean ;;
+    esac
+} always {
+    (( ! $#_zache_tmps )) || builtin zf_rm -f -- $_zache_tmps 2>/dev/null
+    unfunction _zache_compile_all _zache_compile_check _zache_compile_clean \
+        _zache_compile_whole
+}
+return $_zache_failed
